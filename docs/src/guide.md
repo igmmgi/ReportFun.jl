@@ -1,0 +1,265 @@
+# Guide
+
+This page covers the details that are left out of the README: configuration, keys and sub-keys,
+tables, styles, multi-script projects, the Quarto and Typst outputs, and extending the package.
+
+## Configuration
+
+### `ReportFun.toml`
+
+Scripts look for a `ReportFun.toml` in their own directory and then in each parent directory, so
+one file at the project root covers every script. Relative paths are resolved from the directory
+containing the file.
+
+```toml
+store = "manuscript/stats.json"     # raw results (required)
+style = "APA7"                      # APA7, Nature, AMA, Lancet, IEEE
+latex = "manuscript/stats.tex"      # \rep{...} macro file
+tables_dir = "manuscript/tables"    # one standalone .tex file per table
+typst = "manuscript/rep.typ"        # Typst helper module
+quarto = "manuscript"               # directory that receives _extensions/rep/
+prefix = ""                         # prepended to every key
+autosave = true                     # save after every report! call
+replace_source = true               # prune keys a script no longer records
+
+[style_options]                     # keyword overrides for the style
+micro_symbol = "upgreek"
+thousands_sep = false
+```
+
+Only `store` is needed. If `replace_source` is not given, it is `true` for scripts run with
+`julia script.jl` and `false` in interactive sessions.
+
+### Without a configuration file
+
+```julia
+report_to("manuscript/stats.json"; latex = "manuscript/stats.tex", style = APA7())
+```
+
+`report_to` takes the same output options as `ReportFun.toml` (`latex`, `tables_dir`, `typst`,
+`quarto`, `prefix`, `autosave`, `replace_source`) and overrides it. Call `report_to()` with no
+arguments to go back to auto-discovery. If there is neither a `ReportFun.toml` nor a `report_to`
+call, results are kept in an in-memory store, which is useful for trying things out in the REPL.
+
+## Keys and sub-keys
+
+Keys are dot-separated strings such as `"exp1.rt.aov"`. `report_prefix("exp1")` prepends a prefix to
+all following keys; `report_prefix("exp1") do ... end` limits it to a block.
+
+Every entry stores the full inline string under its key and adds sub-keys for partial references
+and table cells. For an ANOVA effect `aov.cond`:
+
+| Key | LaTeX output |
+|---|---|
+| `aov.cond` | `$F(1, 46) = 54.72$, $p < .001$, $\eta_{p}^{2} = .543$` |
+| `aov.cond.stat_str` | `$F(1, 46) = 54.72$` |
+| `aov.cond.F` | `54.72` |
+| `aov.cond.df` / `.df1` / `.df2` | `1, 46` / `1` / `46` |
+| `aov.cond.p` | `$< .001$` (table cell) |
+| `aov.cond.p_val` | `.001` |
+| `aov.cond.p_rel` | `$< .001$` (always includes the relation, e.g. `$= .048$`) |
+| `aov.cond.p_str` | `$p < .001$` |
+| `aov.cond.es` / `.es_str` | `.543` / `$\eta_{p}^{2} = .543$` |
+
+Other entry types add their own sub-keys, for example:
+
+- t-tests: `.t`, `.dz` / `.d` / `.g`, `.diff`, `.ci`, `.ci_str`, `.bf01`, `.bf10`
+- regression terms: `.b`, `.b_str`, `.se`, `.z` / `.t`, `.stat_p_str`, `.ci`, `.or`, `.or_eq`, `.or_ci`, `.or_str`
+- descriptives: `.m`, `.m_str`, `.sd`, `.sd_str`, `.m_sd_cell`, `.m_ci_cell`, `.min`, `.max`, `.range`
+- proportions: `.count`, `.total`, `.pct`, `.ratio`
+- ranges: `.low`, `.high`, `.span`
+
+Call `report()` in the REPL, or open `stats.rendered.json`, to see every key with its rendered text.
+`report("aov.cond.p_str"; target = :latex)` previews a single key.
+
+## Recording values
+
+`report!(key; ...)` infers the entry type from its keyword arguments:
+
+| Keywords | Entry type |
+|---|---|
+| `F`, `df`, `p`, optional `etap2` / `etag2` / `eta2` / `omega2` | ANOVA effect |
+| `t`, `df`, `p`, optional `dz` / `d` / `g`, `diff`, `ci`, `bf01` | t-test |
+| `b`, `se`, `z` or `t`, `p`, optional `ci`, `odds_ratio = true` | regression term or contrast |
+| `r` or `rho`, `p`, optional `df` / `n`, `partial = true` | correlation |
+| `mean`, optional `sd`, `sem`, `min`, `max`, `ci`, `n` | descriptives |
+| `count`, `total` | proportion |
+| `range = (lo, hi)` or `low`, `high` | range |
+| `bf01` or `bf10` | Bayes factor |
+| `chisq`, `df`, `p`, optional `n` | chi-squared test |
+| any registered symbol, e.g. `H`, `W`, `U`, `ICC` | generic statistic |
+
+Common options are `unit = "μV"`, `signed = true` (always show `+`/`−`), and `digits = 1`.
+Descriptives also accept `scale = 100`, for example to report proportions as percentages.
+
+Named tuples are handled the same way, so anything that returns `(t = ..., df = ..., p = ...)`
+can be piped straight into `report!`. This includes `AnovaFun.paired_ttest` and
+`AnovaFun.independent_ttest`. Their unsigned `dz` / `d` take the sign of `t` unless you pass
+`sign_from_t = false`.
+
+### Threshold-safe labelled p-values
+
+Cluster and permutation results are often reported as `p_min`, and corrected values as `p_adj`.
+Record them with the matching keyword so the relation (`=` or `<`) is chosen together with the
+rounding:
+
+```julia
+report!("tfce.pmin"; p_min = minimum(p_corrected))   # p_min < .001  or  p_min = .082
+report!("pw.adj"; p_adj = p_holm)                    # p_adj = .012
+report!("cl.fwer"; p_fwer = p_cluster)               # p_FWER = .049
+report!("custom"; p = p_val, label = :p_min)         # same as p_min = p_val
+```
+
+If you would rather write the symbol in the manuscript yourself, use the `.p_rel` sub-key, which
+always includes the relation: `$p_{\min}$~\rep{tfce.pmin.p_rel}`. Do not write
+`$p_{\min} = \rep{tfce.pmin.p}$`: that breaks as soon as a re-run gives a value below `.001`.
+
+## Tables
+
+### From a table
+
+Any Tables.jl source (for example a `DataFrame`) can be piped into `report!`:
+
+```julia
+summary_df |> report!("summary";
+    headers = ["Condition", :M, :SD, :p],
+    p_cols = [:p],
+    signed_cols = [:M],
+    digits = Dict(:M => 2, :SD => 2),
+    caption = "Condition means",
+)
+```
+
+### Structured tables
+
+`ReportTable` builds a table from headers and rows. Headers, cells, captions, and notes accept:
+
+- plain strings (Unicode such as `×`, `μ`, `–` is escaped correctly for each target)
+- symbols for statistical notation: `:p`, `:etap2`, `:bf01`, `:SD`
+- `:F => (1, 46)` for a symbol with degrees of freedom
+- tuples for mixed text, e.g. `(:M, " (", :SD, ") [μV]")`
+- `ReportRef("key.subkey")` for recorded values
+- `nothing` for an em-dash placeholder
+- `ReportFun.RawTarget(; latex = ..., typst = ..., markdown = ...)` for backend-specific markup
+
+`TableGroupRow("Experiment 1")` adds a full-width section heading, and `indent_rows` indents the
+rows under it:
+
+```julia
+report!("anova_summary", ReportTable(
+    ["Effect", :F => (1, 46), :p, :etap2],
+    [
+        TableGroupRow("N400 (300–500 ms)"),
+        ["Redundancy", ReportRef("n400.redundancy.F"), ReportRef("n400.redundancy.p"), ReportRef("n400.redundancy.es")],
+        ["Operator", ReportRef("n400.operator.F"), ReportRef("n400.operator.p"), ReportRef("n400.operator.es")],
+    ];
+    indent_rows = [false, true, true],
+    caption = "ANOVA summary",
+    note = ("Effect sizes are partial ", :etap2, "."),
+    note_macro = :tablenote,     # use apa7.cls \tablenote instead of threeparttable tablenotes
+    label = "tab:anova",
+))
+```
+
+LaTeX output uses `booktabs` and `threeparttable`. Tables can reference keys recorded by other
+scripts. If a referenced key is missing when the files are written, a visible
+`??key??` placeholder is rendered and a warning is printed instead of failing the export.
+
+## Styles
+
+| Style | Typical use |
+|---|---|
+| `APA7()` | Psychology (default): `p < .001`, no leading zero for bounded values |
+| `Nature()` | Exact p-values, scientific notation below `.001` |
+| `AMA()` | Medical journals: uppercase `P`, CIs in parentheses with "to" |
+| `Lancet()` | Like AMA, with leading zeros |
+| `IEEE()` | Engineering: leading zeros, square-bracket CIs |
+| `CustomStyle(...)` | Full control over every option |
+
+Each built-in style accepts keyword overrides, for example `APA7(micro_symbol = :upgreek)`,
+`APA7(thousands_sep = false)`, or `Nature(p_uppercase = true)`. The available options are the
+fields of `CustomStyle` (digits for each quantity, `p_min`, `p_exact`, `leading_zero_bounded`,
+`ci_brackets`, `ci_sep`, `plus_sign`, `anova_effect_size`, and so on).
+
+Values are stored unrounded in `stats.json`, and the style is applied only when the files are
+written, so each number is rounded exactly once.
+
+## Multiple scripts
+
+Several scripts can share one `stats.json`. Each entry records the script that wrote it
+(`source`, taken from the file name). When a script is run with `replace_source = true`:
+
+- entries from other scripts are never touched;
+- keys this script wrote in a previous run but not in the current one are removed when the script
+  finishes (at `ReportFun.report_flush()` or process exit), not during intermediate saves.
+
+Writes are protected by a lock file, keys are sorted so the JSON diffs cleanly, and files are only
+rewritten when something changed. Wrap large loops in `ReportFun.report_batch() do ... end` to
+save once at the end.
+
+`ReportFun.delete_source!(store, "old_script")` followed by `ReportFun.save!(store)` removes
+everything a script recorded, for example after renaming it.
+
+## Output formats
+
+### LaTeX
+
+Add `\input{stats}` to the preamble and use `\rep{key}` or `\rep{table:name}`. Missing keys render
+as a bold `??key??` instead of stopping compilation. Use [`flatten_latex`](@ref) to produce a
+submission file with every `\rep{...}` replaced by its value (pass `inline_inputs = true` to also
+merge `\input{...}` files).
+
+### Quarto
+
+Set `quarto = "<dir>"` (or call `ReportFun.export_quarto(dir)`). This writes a small Lua shortcode
+extension into `<dir>/_extensions/rep/`, which reads `stats.rendered.json` when the document is
+rendered. Use `{{< rep key >}}` and `{{< rep table:name >}}`; the same document renders to PDF,
+HTML, and Word.
+
+### Typst
+
+Set `typst = "rep.typ"` (or call `ReportFun.export_typst`) and import it:
+
+```typst
+#import "rep.typ": rep, rep-table, rep-raw
+Main effect: #rep("aov.cond").
+#rep-table("anova_summary")
+```
+
+`rep-raw("key")` returns the unrounded values as a Typst dictionary.
+
+## Extending
+
+### New symbols
+
+```julia
+ReportFun.register_symbol!(:dprime; latex = "d'", typst = "d'", markdown = "*d*′", html = "<i>d</i>′", text = "d'")
+report!("sdt.dprime"; dprime = dprime_val)
+```
+
+Pass `bounded = true` for quantities in [−1, 1] so the style's leading-zero rule applies.
+
+### New entry types
+
+```julia
+function ReportFun.render_kind(::Val{:auc}, e::ReportFun.ReportEntry, ctx::ReportFun.RenderContext)
+    v = ReportFun.fmt_num(ctx, e.raw["auc"]; digits = 2, bounded = true)
+    return OrderedDict("" => ReportFun.sym_eq(ctx, :AUC, v), "auc" => ReportFun.cell(ctx, v))
+end
+report!("clf.auc", ReportFun.ReportEntry(:auc, Dict("auc" => auc_val)))
+```
+
+### Results from other packages
+
+Define a method for the result type and record entries on the store:
+
+```julia
+function ReportFun.report!(store::ReportFun.ReportStore, key::AbstractString, x::MyResult; kwargs...)
+    report!(store, key; t = x.t, df = x.df, p = x.p, kwargs...)
+    return x
+end
+```
+
+The formatting helpers (`fmt_num`, `fmt_int`, `fmt_df`, `fmt_p`, `fmt_ci`, `sym_eq`, `sym_with_df`,
+`cell`, `math_wrap`, `unit_math`, `unit_text`, `en_dash`, `escape_text`) handle rounding, signs,
+leading zeros, units, escaping, and target-specific markup.

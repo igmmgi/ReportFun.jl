@@ -1,0 +1,9 @@
+[deps]
+AnovaFun = "786f6bac-1c88-4ef5-b24a-5b341b5d6c78"
+CSV = "336ed68f-0bac-5ca0-87d4-7b16caf5d00b"
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+ReportFun = "9740ac0b-b73e-47c9-a06b-374f380a9478"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
+[sources]
+ReportFun = {path = ".."}

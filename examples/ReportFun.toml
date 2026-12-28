@@ -1,0 +1,6 @@
+store = "manuscript/stats.json"
+style = "APA7"
+latex = "manuscript/stats.tex"
+typst = "manuscript/rep.typ"
+quarto = "manuscript"
+

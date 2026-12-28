@@ -1,0 +1,12 @@
+build/
+Manifest.toml
+manuscript/stats.json
+manuscript/stats.rendered.json
+manuscript/stats.tex
+manuscript/stats.json.lock
+manuscript/rep.typ
+manuscript/_extensions/
+manuscript/*.html
+manuscript/*.docx
+manuscript/*_files/
+

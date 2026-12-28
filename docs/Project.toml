@@ -1,0 +1,10 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+ReportFun = "9740ac0b-b73e-47c9-a06b-374f380a9478"
+
+[sources]
+ReportFun = {path = ".."}
+
+[compat]
+Documenter = "1"
+

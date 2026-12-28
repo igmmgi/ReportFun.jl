@@ -1,0 +1,10 @@
+Manifest.toml
+test/Manifest.toml
+docs/build/
+docs/Manifest.toml
+docs/src/index.md
+*.cov
+*.mem
+.DS_Store
+.idea/
+

@@ -1,0 +1,71 @@
+% Source for docs/src/assets/readme/hero.png (built by make_images.jl)
+\documentclass[border=6pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext, newtxmath}
+\usepackage[scaled=0.9]{inconsolata}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[most]{tcolorbox}
+
+\input{stats}
+
+\definecolor{codebg}{HTML}{F6F8FA}
+\definecolor{frame}{HTML}{D0D7DE}
+\definecolor{kw}{HTML}{CF222E}
+\definecolor{str}{HTML}{0A3069}
+\definecolor{com}{HTML}{6E7781}
+\definecolor{fn}{HTML}{8250DF}
+\definecolor{title}{HTML}{24292F}
+
+\lstdefinelanguage{Julia}{
+  morekeywords={using, for, in, end, function, return, if, else},
+  sensitive=true, morecomment=[l]\#, morestring=[b]",
+}
+\lstdefinelanguage{TeXrep}{
+  morekeywords=[1]{\rep}, sensitive=true,
+}
+\lstset{
+  basicstyle=\ttfamily\small, columns=fullflexible, keepspaces=true,
+  keywordstyle=\color{kw}, stringstyle=\color{str}, commentstyle=\color{com}\itshape,
+  showstringspaces=false, breaklines=true, breakatwhitespace=true,
+}
+
+\newtcolorbox{panel}[1]{enhanced, width=16.5cm, colback=codebg, colframe=frame, boxrule=0.6pt,
+  arc=3pt, left=6pt, right=6pt, top=4pt, bottom=4pt,
+  title={\sffamily\small\bfseries #1}, coltitle=title, colbacktitle=frame!45, toptitle=2pt, bottomtitle=2pt}
+\newtcolorbox{outpanel}[1]{enhanced, width=16.5cm, colback=white, colframe=frame, boxrule=0.6pt,
+  arc=3pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+  title={\sffamily\small\bfseries #1}, coltitle=title, colbacktitle=frame!45, toptitle=2pt, bottomtitle=2pt}
+
+\begin{document}
+\begin{minipage}{16.5cm}
+\begin{panel}{1. Analysis script (analysis.jl)}
+\begin{lstlisting}[language=Julia]
+@report n_subj = length(unique(data.Subject))
+aov = anova(data, :RT, :Subject; within = [:PreviousCongruency, :CurrentCongruency]) |> report!("aov")
+pw  = pairwise(emmeans(aov); simple = :CurrentCongruency) |> report!("ce"; unit = "ms", digits = 1)
+\end{lstlisting}
+\end{panel}
+\vspace{-2pt}
+\begin{center}\color{com}$\Downarrow$\end{center}
+\vspace{-6pt}
+\begin{panel}{2. Manuscript source (manuscript.tex)}
+\begin{lstlisting}[language=TeXrep, keywordstyle=\color{fn}\bfseries]
+... a congruency effect, \rep{aov.currentcongruency}, and an interaction,
+\rep{aov.previouscongruency_x_currentcongruency}. The effect (congruent $-$ incongruent)
+was larger after congruent trials (\rep{ce.congruent.diff}; \rep{ce.congruent}) ...
+\end{lstlisting}
+\end{panel}
+\vspace{-2pt}
+\begin{center}\color{com}$\Downarrow$\end{center}
+\vspace{-6pt}
+\begin{outpanel}{3. Compiled PDF}
+\small
+\ldots{} a congruency effect, \rep{aov.currentcongruency}, and an interaction,
+\rep{aov.previouscongruency_x_currentcongruency}. The effect (congruent $-$ incongruent)
+was larger after congruent trials (\rep{ce.congruent.diff}; \rep{ce.congruent}) \ldots
+\end{outpanel}
+\end{minipage}
+\end{document}
+
