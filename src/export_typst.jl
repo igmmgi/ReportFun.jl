@@ -47,3 +47,266 @@ function export_typst(store::ReportStore, typ_path::AbstractString = "rep.typ"; 
     end
     return tpath
 end
+
+# ── Typst source segmentation (skipping // comments, nested /* */ comments, and raw spans) ──
+
+function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,Int}}
+    segs = Tuple{Symbol,String,Int}[]
+    buf = IOBuffer()
+    mode = :code
+    seg_line = 1
+    line = 1
+    i = firstindex(src)
+    n = lastindex(src)
+
+    flush_seg!(new_mode::Symbol) = begin
+        s = String(take!(buf))
+        isempty(s) || push!(segs, (mode, s, seg_line))
+        mode = new_mode
+        seg_line = line
+    end
+
+    block_depth = 0
+    raw_ticks = 0
+    in_str = false
+
+    while i <= n
+        c = src[i]
+        nxt_i = nextind(src, i)
+        nxt = nxt_i <= n ? src[nxt_i] : '\0'
+
+        if mode === :line_comment
+            write(buf, c)
+            if c == '\n'
+                line += 1
+                flush_seg!(:code)
+            end
+            i = nxt_i
+        elseif mode === :block_comment
+            if c == '/' && nxt == '*'
+                block_depth += 1
+                write(buf, "/*")
+                i = nextind(src, nxt_i)
+            elseif c == '*' && nxt == '/'
+                block_depth -= 1
+                write(buf, "*/")
+                i = nextind(src, nxt_i)
+                block_depth == 0 && flush_seg!(:code)
+            else
+                write(buf, c)
+                c == '\n' && (line += 1)
+                i = nxt_i
+            end
+        elseif mode === :raw
+            if c == '`'
+                cnt = 0
+                j = i
+                while j <= n && src[j] == '`'
+                    cnt += 1
+                    j = nextind(src, j)
+                end
+                write(buf, SubString(src, i, prevind(src, j)))
+                i = j
+                if cnt >= raw_ticks
+                    flush_seg!(:code)
+                end
+            else
+                write(buf, c)
+                c == '\n' && (line += 1)
+                i = nxt_i
+            end
+        else # :code
+            if in_str
+                write(buf, c)
+                if c == '\\' && nxt_i <= n
+                    write(buf, nxt)
+                    nxt == '\n' && (line += 1)
+                    i = nextind(src, nxt_i)
+                else
+                    c == '"' && (in_str = false)
+                    c == '\n' && (line += 1)
+                    i = nxt_i
+                end
+            elseif c == '"'
+                in_str = true
+                write(buf, c)
+                i = nxt_i
+            elseif c == '/' && nxt == '/'
+                flush_seg!(:line_comment)
+                write(buf, "//")
+                i = nextind(src, nxt_i)
+            elseif c == '/' && nxt == '*'
+                flush_seg!(:block_comment)
+                block_depth = 1
+                write(buf, "/*")
+                i = nextind(src, nxt_i)
+            elseif c == '`'
+                flush_seg!(:raw)
+                cnt = 0
+                j = i
+                while j <= n && src[j] == '`'
+                    cnt += 1
+                    j = nextind(src, j)
+                end
+                raw_ticks = cnt
+                write(buf, SubString(src, i, prevind(src, j)))
+                i = j
+            else
+                write(buf, c)
+                c == '\n' && (line += 1)
+                i = nxt_i
+            end
+        end
+    end
+    s = String(take!(buf))
+    isempty(s) || push!(segs, (mode, s, seg_line))
+    return segs
+end
+
+function _to_typst_literal(x)::String
+    if isnothing(x)
+        return "none"
+    elseif x isa Bool
+        return x ? "true" : "false"
+    elseif x isa Integer
+        return string(x)
+    elseif x isa AbstractFloat
+        isnan(x) && return "float.nan"
+        isinf(x) && return x > 0 ? "float.inf" : "-float.inf"
+        return repr(Float64(x))
+    elseif x isa AbstractString
+        return JSON.json(String(x))
+    elseif x isa AbstractVector
+        isempty(x) && return "()"
+        inner = join([_to_typst_literal(v) for v in x], ", ")
+        return length(x) == 1 ? "($(inner),)" : "($(inner))"
+    elseif x isa AbstractDict
+        isempty(x) && return "(:)"
+        pairs_s = ["$(JSON.json(string(k))): $(_to_typst_literal(v))" for (k, v) in x]
+        return "(" * join(pairs_s, ", ") * ")"
+    else
+        return JSON.json(string(x))
+    end
+end
+
+"""
+    flatten_typst(input_typ::AbstractString; kwargs...) -> String
+    flatten_typst(input_typ::AbstractString, store_or_json::Union{ReportStore,AbstractString};
+                  output_typ::Union{AbstractString,Nothing} = nothing,
+                  style::Union{AbstractReportStyle,Nothing} = nothing,
+                  rep_module::AbstractString = "rep.typ",
+                  inline_includes::Bool = false,
+                  strict::Bool = true) -> String
+
+Expand all `#rep("key")`, `#rep-table("name")`, and `#rep-raw("key")` calls (and strip
+`#import "rep.typ": ...`) in `input_typ`, producing a self-contained Typst manuscript requiring
+neither `rep.typ` nor `stats.json`.
+
+- Pass `output_typ` to write the flattened `.typ` file to disk; returns the flattened string.
+- Set `inline_includes = true` to recursively inline `#include "..."` files.
+- When `strict = true`, throws a `KeyError` if any referenced key cannot be resolved.
+"""
+flatten_typst(input_typ::AbstractString; kwargs...) = flatten_typst(input_typ, report(); kwargs...)
+
+function flatten_typst(
+    input_typ::AbstractString,
+    store_or_json::Union{ReportStore,AbstractString};
+    output_typ::Union{AbstractString,Nothing} = nothing,
+    style::Union{AbstractReportStyle,Nothing} = nothing,
+    rep_module::AbstractString = "rep.typ",
+    inline_includes::Bool = false,
+    strict::Bool = true,
+)::String
+    store = store_or_json isa ReportStore ? store_or_json : load_store(String(store_or_json); style = style)
+    eff_style = isnothing(style) ? store.style : style
+
+    lookup = Dict{String,String}()
+    for (k, tmap) in rendered_flat_map(store; style = eff_style)
+        lookup[k] = tmap["typst"]
+    end
+    for (tname, tbl) in store.tables
+        lookup["table:$(tname)"] = render_table(tbl, store; style = eff_style, target = :typst)
+    end
+
+    rep_base = basename(String(rep_module))
+    missing_keys = String[]
+
+    import_pat = r"(?m)^[ \t]*#import\s+\"([^\"]+)\"\s*:[^\n]*\r?\n?"
+    rep_pat = r"#rep\(\s*\"([^\"]+)\"\s*\)"
+    rep_tbl_pat = r"#rep-table\(\s*\"([^\"]+)\"\s*\)"
+    rep_raw_pat = r"(#?)rep-raw\(\s*\"([^\"]+)\"\s*\)"
+    inc_pat = r"#include\s+\"([^\"]+)\""
+
+    function _process_file(fpath::String)::String
+        isfile(fpath) || throw(SystemError("Typst file not found: $fpath"))
+        base_dir = dirname(abspath(fpath))
+        src = read(fpath, String)
+        segs = _split_typst_segments(src)
+        out = IOBuffer()
+        for (kind, text, _) in segs
+            if kind !== :code
+                write(out, text)
+                continue
+            end
+            t = replace(text, import_pat => function (m_str)
+                cap = match(import_pat, m_str).captures[1]
+                return basename(strip(cap)) == rep_base ? "" : m_str
+            end)
+            t = replace(t, rep_tbl_pat => function (m_str)
+                nm = strip(match(rep_tbl_pat, m_str).captures[1])
+                tk = "table:" * nm
+                if haskey(lookup, tk)
+                    return lookup[tk]
+                else
+                    push!(missing_keys, tk)
+                    return "#text(fill: red, strong[??$(tk)??])"
+                end
+            end)
+            t = replace(t, rep_raw_pat => function (m_str)
+                m = match(rep_raw_pat, m_str)
+                hash_pre, k = m.captures[1], strip(m.captures[2])
+                if haskey(store.entries, k)
+                    return hash_pre * _to_typst_literal(store.entries[k].raw)
+                else
+                    push!(missing_keys, k)
+                    return "#text(fill: red, strong[??$(k)??])"
+                end
+            end)
+            t = replace(t, rep_pat => function (m_str)
+                k = strip(match(rep_pat, m_str).captures[1])
+                if haskey(lookup, k)
+                    return lookup[k]
+                else
+                    push!(missing_keys, k)
+                    return "#text(fill: red, strong[??$(k)??])"
+                end
+            end)
+            if inline_includes
+                t = replace(t, inc_pat => function (m_str)
+                    rel_inc = strip(match(inc_pat, m_str).captures[1])
+                    inc_full = isabspath(rel_inc) ? rel_inc : joinpath(base_dir, rel_inc)
+                    return _process_file(inc_full)
+                end)
+            end
+            write(out, t)
+        end
+        return String(take!(out))
+    end
+
+    flattened = _process_file(String(input_typ))
+    if !isempty(missing_keys)
+        uniq = unique(missing_keys)
+        if strict
+            throw(KeyError("Unresolved Typst rep key(s) in $(input_typ): $(join(uniq, ", "))"))
+        else
+            @warn "Unresolved Typst rep key(s) in $(input_typ)" keys = uniq
+        end
+    end
+
+    if !isnothing(output_typ)
+        out_p = String(output_typ)
+        mkpath(dirname(abspath(out_p)))
+        write(out_p, flattened)
+    end
+    return flattened
+end

@@ -14,6 +14,13 @@ report_to
 report_prefix
 format_p
 flatten_latex
+flatten_typst
+flatten_quarto
+check_manuscript
+render_project
+diff_store
+ReportFun.ManuscriptAudit
+ReportFun.StoreDiff
 ```
 
 ## Tables

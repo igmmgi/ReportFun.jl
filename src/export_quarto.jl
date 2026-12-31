@@ -177,3 +177,243 @@ function export_quarto(
     (!isfile(lua_path) || read(lua_path, String) != lua_src) && write(lua_path, lua_src)
     return (json_path = store.path, rendered_path = rendered_path(store.path), extension_yml = yml_path, lua_path = lua_path)
 end
+
+# ── Quarto/Markdown segmentation (skipping YAML frontmatter, code fences/spans, HTML comments) ──
+
+function _split_qmd_segments(src::AbstractString)::Vector{Tuple{Symbol,String,Int}}
+    segs = Tuple{Symbol,String,Int}[]
+    lines = collect(eachline(IOBuffer(src); keep = true))
+    isempty(lines) && return segs
+
+    nlines = length(lines)
+    idx = 1
+
+    # Optional YAML frontmatter at very start of file
+    if startswith(lines[1], "---") && isempty(strip(lines[1][4:end]))
+        fm = IOBuffer()
+        write(fm, lines[1])
+        idx = 2
+        while idx <= nlines
+            write(fm, lines[idx])
+            ln = lines[idx]
+            idx += 1
+            if (startswith(ln, "---") || startswith(ln, "...")) && isempty(strip(ln[4:end]))
+                break
+            end
+        end
+        push!(segs, (:frontmatter, String(take!(fm)), 1))
+    end
+
+    body = IOBuffer()
+    body_start = idx
+    in_fence = false
+    fence_char = ' '
+    fence_len = 0
+
+    flush_body!(kind::Symbol) = begin
+        s = String(take!(body))
+        isempty(s) || push!(segs, (kind, s, body_start))
+    end
+
+    while idx <= nlines
+        ln = lines[idx]
+        m = match(r"^[ \t]{0,3}(`{3,}|~{3,})", ln)
+        if !in_fence && !isnothing(m)
+            flush_body!(:body)
+            in_fence = true
+            fence_char = m.captures[1][1]
+            fence_len = length(m.captures[1])
+            body_start = idx
+            write(body, ln)
+        elseif in_fence
+            write(body, ln)
+            cm = match(Regex("^[ \\t]{0,3}$(fence_char){$(fence_len),}[ \\t]*\\r?\\n?\$"), ln)
+            if !isnothing(cm)
+                flush_body!(:fence)
+                in_fence = false
+                body_start = idx + 1
+            end
+        else
+            write(body, ln)
+        end
+        idx += 1
+    end
+    flush_body!(in_fence ? :fence : :body)
+
+    # Split :body segments further to protect inline `code` spans and <!-- HTML comments -->
+    out = Tuple{Symbol,String,Int}[]
+    for (kind, text, start_line) in segs
+        if kind !== :body
+            push!(out, (kind, text, start_line))
+            continue
+        end
+        buf = IOBuffer()
+        sub_mode = :code
+        sub_line = start_line
+        line = start_line
+        i = firstindex(text)
+        n = lastindex(text)
+        ticks = 0
+
+        flush_sub!(new_m::Symbol) = begin
+            s = String(take!(buf))
+            isempty(s) || push!(out, (sub_mode, s, sub_line))
+            sub_mode = new_m
+            sub_line = line
+        end
+
+        while i <= n
+            c = text[i]
+            nxt_i = nextind(text, i)
+            if sub_mode === :html_comment
+                if c == '-' && i <= n && startswith(SubString(text, i), "-->")
+                    write(buf, "-->")
+                    i = nextind(text, nextind(text, nxt_i))
+                    flush_sub!(:code)
+                else
+                    write(buf, c)
+                    c == '\n' && (line += 1)
+                    i = nxt_i
+                end
+            elseif sub_mode === :inline_code
+                if c == '`'
+                    cnt = 0
+                    j = i
+                    while j <= n && text[j] == '`'
+                        cnt += 1
+                        j = nextind(text, j)
+                    end
+                    write(buf, SubString(text, i, prevind(text, j)))
+                    i = j
+                    cnt == ticks && flush_sub!(:code)
+                else
+                    write(buf, c)
+                    c == '\n' && (line += 1)
+                    i = nxt_i
+                end
+            else # :code
+                if c == '<' && startswith(SubString(text, i), "<!--")
+                    flush_sub!(:html_comment)
+                    write(buf, "<!--")
+                    i = nextind(text, nextind(text, nextind(text, nxt_i)))
+                elseif c == '`'
+                    flush_sub!(:inline_code)
+                    cnt = 0
+                    j = i
+                    while j <= n && text[j] == '`'
+                        cnt += 1
+                        j = nextind(text, j)
+                    end
+                    ticks = cnt
+                    write(buf, SubString(text, i, prevind(text, j)))
+                    i = j
+                else
+                    write(buf, c)
+                    c == '\n' && (line += 1)
+                    i = nxt_i
+                end
+            end
+        end
+        s = String(take!(buf))
+        isempty(s) || push!(out, (sub_mode, s, sub_line))
+    end
+    return out
+end
+
+function _parse_shortcode_key(arg_str::AbstractString)::String
+    toks = [strip(String(m.match), ['"', '\'']) for m in eachmatch(r"\"[^\"]+\"|'[^']+'|\S+", strip(arg_str))]
+    isempty(toks) && return ""
+    length(toks) == 1 && return toks[1]
+    return "$(toks[1]).$(toks[2])"
+end
+
+"""
+    flatten_quarto(input_qmd::AbstractString; kwargs...) -> String
+    flatten_quarto(input_qmd::AbstractString, store_or_json::Union{ReportStore,AbstractString};
+                   output_qmd::Union{AbstractString,Nothing} = nothing,
+                   style::Union{AbstractReportStyle,Nothing} = nothing,
+                   shortcode_name::AbstractString = "rep",
+                   target::Symbol = :markdown,
+                   strict::Bool = true) -> String
+
+Expand all `{{< rep key >}}`, `{{< rep key sub >}}`, and `{{< rep table:name >}}` shortcodes in
+`input_qmd`, producing a self-contained Quarto document requiring neither `_extensions/rep/` nor
+`stats.json`.
+
+- Pass `output_qmd` to write the flattened `.qmd` file to disk; returns the flattened string.
+- `target` controls the rendered format (`:markdown` default, works for HTML, Word, PDF, and Typst).
+- When `strict = true`, throws a `KeyError` if any shortcode key cannot be resolved.
+"""
+flatten_quarto(input_qmd::AbstractString; kwargs...) = flatten_quarto(input_qmd, report(); kwargs...)
+
+function flatten_quarto(
+    input_qmd::AbstractString,
+    store_or_json::Union{ReportStore,AbstractString};
+    output_qmd::Union{AbstractString,Nothing} = nothing,
+    style::Union{AbstractReportStyle,Nothing} = nothing,
+    shortcode_name::AbstractString = "rep",
+    target::Symbol = :markdown,
+    strict::Bool = true,
+)::String
+    _check_target(target)
+    occursin(r"^[A-Za-z][A-Za-z0-9_-]*$", shortcode_name) ||
+        throw(ArgumentError("Invalid shortcode name '$shortcode_name'"))
+    isfile(input_qmd) || throw(SystemError("Quarto file not found: $input_qmd"))
+
+    store = store_or_json isa ReportStore ? store_or_json : load_store(String(store_or_json); style = style)
+    eff_style = isnothing(style) ? store.style : style
+
+    tkey = string(target)
+    lookup = Dict{String,String}()
+    for (k, tmap) in rendered_flat_map(store; style = eff_style)
+        lookup[k] = tmap[tkey]
+    end
+    for (tname, tbl) in store.tables
+        lookup["table:$(tname)"] = render_table(tbl, store; style = eff_style, target = target)
+    end
+
+    sc_pat = Regex("\\{\\{<\\s*" * shortcode_name * "\\s+([^>]+?)\\s*>\\}\\}")
+    missing_keys = String[]
+
+    src = read(String(input_qmd), String)
+    segs = _split_qmd_segments(src)
+    out = IOBuffer()
+    for (kind, text, _) in segs
+        if kind === :frontmatter
+            # Strip optional reportfun-stats option so flattened file has no dead reference
+            cleaned = replace(text, r"(?m)^[ \t]*reportfun-stats\s*:[^\n]*\r?\n?" => "")
+            write(out, cleaned)
+        elseif kind !== :code
+            write(out, text)
+        else
+            replaced = replace(text, sc_pat => function (m_str)
+                cap = match(sc_pat, m_str).captures[1]
+                k = _parse_shortcode_key(cap)
+                if haskey(lookup, k)
+                    return lookup[k]
+                else
+                    push!(missing_keys, k)
+                    return "**??$(k)??**"
+                end
+            end)
+            write(out, replaced)
+        end
+    end
+    flattened = String(take!(out))
+
+    if !isempty(missing_keys)
+        uniq = unique(missing_keys)
+        if strict
+            throw(KeyError("Unresolved {{< $(shortcode_name) ... >}} key(s) in $(input_qmd): $(join(uniq, ", "))"))
+        else
+            @warn "Unresolved {{< $(shortcode_name) ... >}} key(s) in $(input_qmd)" keys = uniq
+        end
+    end
+
+    if !isnothing(output_qmd)
+        out_p = String(output_qmd)
+        mkpath(dirname(abspath(out_p)))
+        write(out_p, flattened)
+    end
+    return flattened
+end

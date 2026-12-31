@@ -316,6 +316,31 @@ save once at the end.
 `ReportFun.delete_source!(store, "old_script")` followed by `ReportFun.save!(store)` removes
 everything a script recorded, for example after renaming it.
 
+### Auditing, restyling, and diffing
+
+- **Audit a manuscript** before compiling (`check_manuscript` scans `.tex`, `.typ`, `.qmd`/`.md` files or directories, follows `\input` / `#include`, and verifies `ReportRef`s inside cited tables):
+
+```julia
+audit = check_manuscript("manuscript/manuscript.tex")   # auto-discovers ReportFun.toml / stats.json
+check_manuscript("manuscript/"; strict = true)          # throws on missing keys (with typo suggestions)
+```
+
+- **Instant restyle / rebuild** without re-running analysis scripts (e.g. after changing `style` in `ReportFun.toml` from `"APA7"` to `"Nature"`):
+
+```julia
+render_project()                                        # re-renders from ReportFun.toml + stats.json
+render_project(; style = Nature())                      # override style without editing ReportFun.toml
+render_project("manuscript/stats.json"; style = Lancet(), latex = "manuscript/stats.tex")
+```
+
+- **Compare two runs** (`diff_store` flags changed values, added/removed keys and tables, and `p`-values crossing $\alpha = .05$):
+
+```julia
+diff_store("manuscript/stats_old.json", "manuscript/stats.json")
+```
+
+- **Cross-script overwrite protection**: if one script overwrites a key or table previously recorded by another script, ReportFun logs a warning (disable with `warn_overwrite = false` in `ReportFun.toml` or `report_to`).
+
 ## Output formats
 
 ### LaTeX
@@ -330,7 +355,8 @@ merge `\input{...}` files).
 Set `quarto = "<dir>"` (or call `ReportFun.export_quarto(dir)`). This writes a small Lua shortcode
 extension into `<dir>/_extensions/rep/`, which reads `stats.rendered.json` when the document is
 rendered. Use `{{< rep key >}}` and `{{< rep table:name >}}`; the same document renders to PDF,
-HTML, and Word.
+HTML, and Word. Use [`flatten_quarto`](@ref) to expand every shortcode into a standalone `.qmd`
+requiring neither `_extensions/rep/` nor `stats.json`.
 
 ### Typst
 
@@ -342,7 +368,9 @@ Main effect: #rep("aov.cond").
 #rep-table("anova_summary")
 ```
 
-`rep-raw("key")` returns the unrounded values as a Typst dictionary.
+`rep-raw("key")` returns the unrounded values as a Typst dictionary. Use [`flatten_typst`](@ref) to
+produce a self-contained `.typ` file with `#rep`, `#rep-table`, `#rep-raw`, and optional `#include`
+files inlined.
 
 ## Extending
 

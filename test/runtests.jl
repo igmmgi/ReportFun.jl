@@ -27,13 +27,16 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             :report!, :report, Symbol("@report"), :report_to, :report_prefix,
             :ReportTable, :ReportRef, :TableGroupRow, :render_table,
             :APA7, :Nature, :AMA, :Lancet, :IEEE, :CustomStyle,
-            :flatten_latex, :format_p,
+            :flatten_latex, :flatten_typst, :flatten_quarto,
+            :check_manuscript, :render_project, :diff_store, :format_p,
         ])
         @static if VERSION >= v"1.11"
             @test Base.ispublic(ReportFun, :ReportStore) && !Base.isexported(ReportFun, :ReportStore)
             @test Base.ispublic(ReportFun, :export_latex) && !Base.isexported(ReportFun, :export_latex)
             @test Base.ispublic(ReportFun, :report_batch) && !Base.isexported(ReportFun, :report_batch)
             @test Base.ispublic(ReportFun, :LatexTableOptions) && !Base.isexported(ReportFun, :LatexTableOptions)
+            @test Base.ispublic(ReportFun, :ManuscriptAudit) && !Base.isexported(ReportFun, :ManuscriptAudit)
+            @test Base.ispublic(ReportFun, :StoreDiff) && !Base.isexported(ReportFun, :StoreDiff)
             @test Base.ispublic(ReportFun, :fmt_stars) && !Base.isexported(ReportFun, :fmt_stars)
             @test Base.ispublic(ReportFun, :fmt_bf) && !Base.isexported(ReportFun, :fmt_bf)
             @test Base.ispublic(ReportFun, :format_num) && !Base.isexported(ReportFun, :format_num)
@@ -1344,5 +1347,221 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             @test ReportFun.style_config(s_de2.style) == ReportFun.style_config(de)
             @test report(s_de2, "m"; target = :text) == "M = 1.234,56, SD = 12,30"
         end
+    end
+
+    @testset "Workflow: overwrite warnings, check_manuscript, render_project, diff_store & flatten (3.1–3.4)" begin
+        ReportFun.reset_session!()
+        mktempdir() do dir
+            jp = joinpath(dir, "stats.json")
+
+            # 3.1 Cross-script overwrite warning (entries and tables; opt-out with warn_overwrite = false)
+            s1 = ReportFun.ReportStore(jp; source = "script_a")
+            report!(s1, "shared.k", 10)
+            report!(s1, "shared_t", ReportTable(["A"], [[1]]))
+            ReportFun.save!(s1)
+
+            s2 = ReportFun.ReportStore(jp; source = "script_b")
+            @test_logs (:warn, r"previously recorded by source \"script_a\"") report!(s2, "shared.k", 20)
+            @test_logs (:warn, r"table 'shared_t'.*script_a") report!(s2, "shared_t", ReportTable(["A"], [[2]]))
+
+            s3 = ReportFun.ReportStore(jp; source = "script_b", warn_overwrite = false)
+            @test_logs report!(s3, "shared.k", 30)
+
+            # Build a complete project with ReportFun.toml + LaTeX, Typst, Quarto manuscripts
+            pdir = joinpath(dir, "proj")
+            mdir = joinpath(pdir, "manuscript")
+            sdir = joinpath(mdir, "sections")
+            mkpath(sdir)
+            write(joinpath(pdir, "ReportFun.toml"), """
+            store = "manuscript/stats.json"
+            style = "APA7"
+            latex = "manuscript/stats.tex"
+            tables_dir = "manuscript/tables"
+            typst = "manuscript/rep.typ"
+            quarto = "manuscript"
+            """)
+            proj_json = joinpath(mdir, "stats.json")
+            stp = ReportFun.ReportStore(proj_json; source = "analysis", style = APA7())
+            report!(stp, "n_subj", 30)
+            report!(stp, "aov.cond"; F = 24.5, df = (1, 29), p = 0.0002, etap2 = 0.458)
+            report!(stp, "aov.int"; F = 1.2, df = (1, 29), p = 0.282, etap2 = 0.040)
+            report!(stp, "unused.metric", 99)
+            report!(stp, "anova", ReportTable(
+                ["Effect", :F => (1, 29), :p, :etap2],
+                [
+                    ["Condition", ReportRef("aov.cond.F"), ReportRef("aov.cond.p"), ReportRef("aov.cond.es")],
+                    ["Interaction", ReportRef("aov.int.F"), ReportRef("aov.int.p"), ReportRef("aov.int.es")],
+                ];
+                caption = "ANOVA Summary",
+                label = "tbl-anova",
+            ))
+            report!(stp, "unused_tbl", ReportTable(["X"], [[1]]))
+            ReportFun.save!(stp)
+            ReportFun.export_latex(stp, joinpath(mdir, "stats.tex"); tables_dir = joinpath(mdir, "tables"))
+            ReportFun.export_typst(stp, joinpath(mdir, "rep.typ"))
+            ReportFun.export_quarto(stp, mdir)
+
+            # 3.1 check_manuscript across .tex (with \input), .typ (with #include + comments), .qmd (with code fence/comments)
+            write(joinpath(sdir, "results.tex"), """
+            Across \\rep{n_subj} participants, \\rep{aov.cond} (Table~\\ref{tbl-anova}).
+            % \\rep{commented.missing}
+            \\rep{table:anova}
+            """)
+            write(joinpath(mdir, "paper.tex"), """
+            \\documentclass{article}
+            \\input{stats}
+            \\begin{document}
+            \\input{sections/results}
+            \\end{document}
+            """)
+            aud_tex = check_manuscript(joinpath(mdir, "paper.tex"))
+            @test aud_tex.ok
+            @test length(aud_tex.files) == 2
+            @test isempty(aud_tex.missing_keys)
+            @test aud_tex.unused_entries == ["unused.metric"] # aov.int used via table:anova ReportRef!
+            @test aud_tex.unused_tables == ["unused_tbl"]
+            @test occursin("ManuscriptAudit: OK", sprint(show, MIME("text/plain"), aud_tex))
+
+            # Typo detection + Levenshtein suggestions + strict = true
+            write(joinpath(mdir, "bad.tex"), "Effect: \\rep{aov.con} and \\rep{table:anva}.\n")
+            aud_bad = check_manuscript(joinpath(mdir, "bad.tex"); store = proj_json)
+            @test !aud_bad.ok
+            @test length(aud_bad.missing_keys) == 2
+            @test "aov.cond" in aud_bad.missing_keys[1].suggestions
+            @test "table:anova" in aud_bad.missing_keys[2].suggestions
+            @test_throws KeyError check_manuscript(joinpath(mdir, "bad.tex"); store = proj_json, strict = true)
+
+            # Broken ReportRef inside a referenced table is caught
+            st_broken = ReportFun.load_store(proj_json)
+            report!(st_broken, "broken_tbl", ReportTable(["A"], [[ReportRef("aov.missing_ref")]]))
+            write(joinpath(mdir, "broken_t.tex"), "\\rep{table:broken_tbl}\n")
+            aud_bt = check_manuscript(joinpath(mdir, "broken_t.tex"); store = st_broken)
+            @test !aud_bt.ok && any(m -> m.key == "aov.missing_ref" && m.file == "table:broken_tbl", aud_bt.missing_keys)
+
+            # Typst manuscript with #include, comments, backticks, #rep, #rep-table, #rep-raw
+            write(joinpath(sdir, "part.typ"), """
+            N = #rep("n_subj"), effect: #rep("aov.cond").
+            Raw F: #str(rep-raw("aov.cond").at("F")).
+            // #rep("ignored.line.comment")
+            /* #rep("ignored.block.comment") */
+            `#rep("ignored.inline.code")`
+            #rep-table("anova")
+            """)
+            write(joinpath(mdir, "paper.typ"), """
+            #import "rep.typ": rep, rep-table, rep-raw
+            = Results
+            #include "sections/part.typ"
+            """)
+            aud_typ = check_manuscript(joinpath(mdir, "paper.typ"); store = proj_json)
+            @test aud_typ.ok && length(aud_typ.files) == 2
+            @test aud_typ.unused_entries == ["unused.metric"]
+
+            # Quarto manuscript with YAML, fenced code block, HTML comment, 1-arg and 2-arg shortcodes
+            write(joinpath(mdir, "paper.qmd"), """
+            ---
+            title: "Audit & Flatten Test"
+            reportfun-stats: stats.rendered.json
+            ---
+
+            Across {{< rep n_subj >}} participants: {{< rep aov.cond >}} (p = {{< rep aov.cond p >}}).
+
+            <!-- {{< rep ignored.html.comment >}} -->
+            ```markdown
+            {{< rep ignored.code.fence >}}
+            ```
+            Inline `{{< rep ignored.inline >}}`.
+
+            {{< rep table:anova >}}
+            """)
+            aud_qmd = check_manuscript(joinpath(mdir, "paper.qmd"); store = proj_json)
+            @test aud_qmd.ok && aud_qmd.unused_entries == ["unused.metric"]
+
+            # Directory scan skips generated stats.tex, rep.typ, and _extensions/
+            rm(joinpath(mdir, "bad.tex"))
+            rm(joinpath(mdir, "broken_t.tex"))
+            aud_dir = check_manuscript(mdir)
+            @test aud_dir.ok && all(f -> !endswith(f, "stats.tex") && !endswith(f, "rep.typ"), aud_dir.files)
+
+            # 3.2 render_project: instant restyle APA7 -> Nature without re-running analysis
+            res_nat = render_project(pdir; style = Nature())
+            @test res_nat.style isa Nature
+            @test occursin("2.00 \\times 10^{-4}", read(joinpath(mdir, "stats.tex"), String))
+            @test occursin("0.46", read(joinpath(mdir, "stats.tex"), String)) # Nature eta_digits = 2, leading zero
+            @test occursin("style: nature", read(joinpath(mdir, "rep.typ"), String))
+            # Direct JSON path mode also works
+            res_lan = render_project(proj_json; style = Lancet(), latex = joinpath(mdir, "stats_lancet.tex"))
+            @test occursin("\$P < 0.001\$", read(joinpath(mdir, "stats_lancet.tex"), String))
+            # Restore APA7 via ReportFun.toml
+            render_project(pdir)
+            @test occursin("\$p < .001\$", read(joinpath(mdir, "stats.tex"), String))
+
+            # 3.3 diff_store: added, removed, changed, significance crossing, unchanged, table changes
+            st_old = ReportFun.load_store(proj_json)
+            st_new = ReportFun.load_store(proj_json)
+            @test isempty(diff_store(st_old, st_new))
+            report!(st_new, "aov.int"; F = 5.12, df = (1, 29), p = 0.031, etap2 = 0.150) # crossed α = 0.05!
+            report!(st_new, "new.key", 42)
+            delete!(st_new, "unused.metric")
+            report!(st_new, "extra_tbl", ReportTable(["Y"], [[9]]))
+
+            d = diff_store(st_old, st_new)
+            @test !isempty(d)
+            @test d.added == ["new.key"]
+            @test d.removed == ["unused.metric"]
+            @test length(d.changed) == 1 && d.changed[1].key == "aov.int" && d.changed[1].sig_changed
+            @test d.tables_added == ["extra_tbl"]
+            @test "anova" in d.tables_changed # table:anova references aov.int!
+            @test d.unchanged_count == 2
+            shown_d = sprint(show, MIME("text/plain"), d)
+            @test occursin("crossed", shown_d) && occursin("+ new.key", shown_d) && occursin("- unused.metric", shown_d)
+
+            # 3.4 flatten_typst & flatten_quarto (standalone compile in isolated temp dir with NO stats.json/rep.typ/_extensions)
+            flat_dir = joinpath(dir, "submission")
+            mkpath(flat_dir)
+            flat_typ = flatten_typst(
+                joinpath(mdir, "paper.typ"), proj_json;
+                output_typ = joinpath(flat_dir, "paper_flat.typ"),
+                inline_includes = true,
+            )
+            @test !occursin("#import \"rep.typ\"", flat_typ)
+            @test !occursin("#rep(\"aov.cond\")", flat_typ)
+            @test occursin("// #rep(\"ignored.line.comment\")", flat_typ)
+            @test occursin("/* #rep(\"ignored.block.comment\") */", flat_typ)
+            @test occursin("`#rep(\"ignored.inline.code\")`", flat_typ)
+            @test occursin("24.50", flat_typ)
+
+            flat_qmd = flatten_quarto(
+                joinpath(mdir, "paper.qmd"), proj_json;
+                output_qmd = joinpath(flat_dir, "paper_flat.qmd"),
+            )
+            @test !occursin("reportfun-stats", flat_qmd)
+            @test !occursin("{{< rep aov.cond >}}", flat_qmd)
+            @test occursin("{{< rep ignored.code.fence >}}", flat_qmd)
+            @test occursin("{{< rep ignored.html.comment >}}", flat_qmd)
+            @test occursin("{{< rep ignored.inline >}}", flat_qmd)
+            @test occursin("*F*(1, 29) = 24.50", flat_qmd)
+
+            # Strict missing key error for flatten_typst & flatten_quarto
+            write(joinpath(mdir, "miss.typ"), "#rep(\"does.not.exist\")\n")
+            write(joinpath(mdir, "miss.qmd"), "{{< rep does.not.exist >}}\n")
+            @test_throws KeyError flatten_typst(joinpath(mdir, "miss.typ"), proj_json)
+            @test_throws KeyError flatten_quarto(joinpath(mdir, "miss.qmd"), proj_json)
+
+            if HAS_QUARTO
+                # Compile flattened Typst standalone (zero stats.json or rep.typ in flat_dir!)
+                run(pipeline(Cmd(`quarto typst compile paper_flat.typ paper_flat.pdf`; dir = flat_dir); stdout = devnull))
+                @test isfile(joinpath(flat_dir, "paper_flat.pdf"))
+                if HAS_PDFTOTEXT
+                    txt = pdf_text(joinpath(flat_dir, "paper_flat.pdf"))
+                    @test occursin("24.50", txt) && occursin("Raw F: 24.5", txt) && occursin("ANOVA Summary", txt) && !occursin("??", txt)
+                end
+
+                # Render flattened Quarto standalone (zero _extensions or stats.json in flat_dir!)
+                run(pipeline(Cmd(`quarto render paper_flat.qmd --to html --quiet`; dir = flat_dir); stdout = devnull))
+                html = read(joinpath(flat_dir, "paper_flat.html"), String)
+                @test occursin("24.50", html) && occursin("ANOVA Summary", html) && !occursin("??", html)
+            end
+        end
+        ReportFun.reset_session!()
     end
 end

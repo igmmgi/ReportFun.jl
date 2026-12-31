@@ -26,13 +26,15 @@ export ReportTable, ReportRef, TableGroupRow, render_table
 # Styles
 export APA7, Nature, AMA, Lancet, IEEE, CustomStyle
 
-# Submission & standalone p-value formatting
-export flatten_latex, format_p
+# Submission, workflow, auditing & standalone p-value formatting
+export flatten_latex, flatten_typst, flatten_quarto
+export check_manuscript, render_project, diff_store, format_p
 
 @static if VERSION >= v"1.11"
     eval(Expr(
         :public,
-        :ReportStore, :ReportEntry, :LatexTableOptions, :save!, :load_store, :delete_source!,
+        :ReportStore, :ReportEntry, :LatexTableOptions, :ManuscriptAudit, :StoreDiff,
+        :save!, :load_store, :delete_source!,
         :report_flush, :report_batch, :reset_session!,
         :export_latex, :export_quarto, :export_typst,
         :AbstractReportStyle, :style_config, :RenderContext, :render_kind, :register_symbol!,
@@ -51,5 +53,6 @@ include("export_latex.jl")
 include("export_quarto.jl")
 include("export_typst.jl")
 include("report.jl")
+include("workflow.jl")
 
 end # module ReportFun

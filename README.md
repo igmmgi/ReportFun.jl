@@ -109,8 +109,9 @@ The same `stats.json` works directly in Typst (`#rep("aov.currentcongruency")`, 
 - **Package extensions** (loaded automatically): `AnovaFun.jl` (`anova`, `emmeans`, `pairwise`, `paired_ttest`, `independent_ttest`, plus `sphericity_check` attachment), `MixedModels.jl`, `GLM.jl`, and `HypothesisTests.jl`.
 - **One-liner publication tables**: build `ReportTable`s directly from `AnovaResult` (single or stacked multi-ANOVA), `EmmeansResult` (single or side-by-side multi-DV), `PairwiseResult`, `GLM`/`MixedModels` (single or multi-model comparisons), or any `DataFrame`, with significance stars and LaTeX layout options (`longtable`, `floating = false`, `only_contents`, `table*`, `sidewaystable`, `siunitx` `:S`).
 - **Summaries and custom values**: descriptives (`mean`, `sd`, `min`, `max`), t-test group means (`means`, `sds`), counts/proportions, correlations (`r`, `rho`), Bayes factors (`bf01`, `bf10`), sphericity / Mauchly's $W$ / jackknife $F_c$, ranges, and labelled p-values (`p_min`, `p_adj`, `p_fwer`).
-- **Multi-script projects**: several scripts can write to one `stats.json`; each entry is tagged by script name so re-running one script updates and prunes only its own entries.
-- **Macro-free LaTeX submission**: inline every `\rep{...}` and table into a plain `.tex` file:
+- **Multi-script projects**: several scripts can write to one `stats.json`; each entry is tagged by script name (with cross-script overwrite warnings) so re-running one script updates and prunes only its own entries.
+- **Auditing, restyling, and diffing**: verify manuscripts against `stats.json` with `check_manuscript` (catching missing keys with typo suggestions and unused entries), switch journal styles without re-running analyses via `render_project`, and inspect changes between runs with `diff_store`.
+- **Self-contained submission**: inline every macro/shortcode and table into standalone `.tex`, `.typ`, or `.qmd` files with `flatten_latex`, `flatten_typst`, and `flatten_quarto`:
   ```julia
   flatten_latex("manuscript/main.tex", "manuscript/stats.json"; output_tex = "submission/main.tex", inline_inputs = true)
   ```

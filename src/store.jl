@@ -189,6 +189,7 @@ mutable struct ReportStore
     path::Union{String,Nothing}
     source::Union{String,Nothing}
     replace_source::Bool
+    warn_overwrite::Bool
     style::AbstractReportStyle
     entries::OrderedDict{String,ReportEntry}
     tables::OrderedDict{String,ReportTable}
@@ -236,11 +237,12 @@ function ReportStore(
     source::Union{AbstractString,Symbol,Nothing} = :auto,
     style::AbstractReportStyle = APA7(),
     replace_source::Bool = true,
+    warn_overwrite::Bool = true,
     autoload::Bool = true,
 )
     p = isnothing(path) ? nothing : abspath(String(path))
     store = ReportStore(
-        p, _resolve_source(source), replace_source, style,
+        p, _resolve_source(source), replace_source, warn_overwrite, style,
         OrderedDict{String,ReportEntry}(), OrderedDict{String,ReportTable}(),
         Set{String}(), Set{String}(), Set{String}(),
     )
@@ -278,6 +280,12 @@ end
 function _put_entry!(store::ReportStore, key::AbstractString, entry::ReportEntry)::ReportEntry
     k = _validate_key(key)
     e = isnothing(entry.source) ? _with_source(entry, store.source) : entry
+    if store.warn_overwrite && haskey(store.entries, k)
+        prev = store.entries[k]
+        if !isnothing(prev.source) && !isnothing(e.source) && prev.source != e.source
+            @warn "ReportFun: key '$k' was previously recorded by source \"$(prev.source)\" and is being overwritten by \"$(e.source)\""
+        end
+    end
     store.entries[k] = e
     delete!(store.deleted, k)
     delete!(store.dropped, k)
@@ -289,6 +297,12 @@ function _put_table!(store::ReportStore, table::ReportTable)::ReportTable
     name = _validate_key(table.name)
     t = name == table.name ? table : _with_name(table, name)
     t = isnothing(t.source) ? _with_source(t, store.source) : t
+    if store.warn_overwrite && haskey(store.tables, t.name)
+        prev = store.tables[t.name]
+        if !isnothing(prev.source) && !isnothing(t.source) && prev.source != t.source
+            @warn "ReportFun: table '$(t.name)' was previously recorded by source \"$(prev.source)\" and is being overwritten by \"$(t.source)\""
+        end
+    end
     store.tables[t.name] = t
     delete!(store.deleted, "table:" * t.name)
     delete!(store.dropped, "table:" * t.name)

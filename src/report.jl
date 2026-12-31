@@ -55,13 +55,14 @@ function _open_toml_session(toml_path::String, caller_source::Union{String,Nothi
     store_path = _resolve_rel(base_dir, get(cfg, "store", "stats.json"))
     style = _style_from_name(string(get(cfg, "style", "APA7")), get(cfg, "style_options", Dict{String,Any}()))
     replace_source = Bool(get(cfg, "replace_source", !isinteractive()))
+    warn_overwrite = Bool(get(cfg, "warn_overwrite", true))
     autosave = Bool(get(cfg, "autosave", true))
     latex = _resolve_rel(base_dir, get(cfg, "latex", nothing))
     tables_dir = _resolve_rel(base_dir, get(cfg, "tables_dir", nothing))
     typst = _resolve_rel(base_dir, get(cfg, "typst", nothing))
     quarto = _resolve_rel(base_dir, get(cfg, "quarto", nothing))
     default_prefix = String(strip(string(get(cfg, "prefix", "")), '.'))
-    store = ReportStore(store_path; source = caller_source, style = style, replace_source = replace_source)
+    store = ReportStore(store_path; source = caller_source, style = style, replace_source = replace_source, warn_overwrite = warn_overwrite)
     _ensure_atexit!()
     return _ReportSession(store, latex, tables_dir, typst, quarto, default_prefix, autosave, false)
 end
@@ -136,6 +137,7 @@ function report_to(
     style::AbstractReportStyle = APA7(),
     source::Union{AbstractString,Symbol,Nothing} = :auto,
     replace_source::Bool = !isinteractive(),
+    warn_overwrite::Bool = true,
     latex::Union{AbstractString,Nothing} = nothing,
     tables_dir::Union{AbstractString,Nothing} = nothing,
     typst::Union{AbstractString,Nothing} = nothing,
@@ -145,7 +147,7 @@ function report_to(
 )::ReportStore
     prev = lock(() -> _EXPLICIT_SESSION[], _STATE_LOCK)
     (!isnothing(prev) && (prev.dirty || _needs_prune(prev))) && _flush_session!(prev; prune = true)
-    store = ReportStore(path; source = _resolve_source(source), style = style, replace_source = replace_source)
+    store = ReportStore(path; source = _resolve_source(source), style = style, replace_source = replace_source, warn_overwrite = warn_overwrite)
     sess = _ReportSession(
         store,
         isnothing(latex) ? nothing : abspath(String(latex)),
