@@ -69,6 +69,7 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
     block_depth = 0
     raw_ticks = 0
     in_str = false
+    prev_c = '\0'
 
     while i <= n
         c = src[i]
@@ -81,20 +82,24 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
                 line += 1
                 flush_seg!(:code)
             end
+            prev_c = c
             i = nxt_i
         elseif mode === :block_comment
             if c == '/' && nxt == '*'
                 block_depth += 1
                 write(buf, "/*")
+                prev_c = '*'
                 i = nextind(src, nxt_i)
             elseif c == '*' && nxt == '/'
                 block_depth -= 1
                 write(buf, "*/")
+                prev_c = '/'
                 i = nextind(src, nxt_i)
                 block_depth == 0 && flush_seg!(:code)
             else
                 write(buf, c)
                 c == '\n' && (line += 1)
+                prev_c = c
                 i = nxt_i
             end
         elseif mode === :raw
@@ -106,6 +111,7 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
                     j = nextind(src, j)
                 end
                 write(buf, SubString(src, i, prevind(src, j)))
+                prev_c = '`'
                 i = j
                 if cnt >= raw_ticks
                     flush_seg!(:code)
@@ -113,6 +119,7 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
             else
                 write(buf, c)
                 c == '\n' && (line += 1)
+                prev_c = c
                 i = nxt_i
             end
         else # :code
@@ -120,25 +127,35 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
                 write(buf, c)
                 if c == '\\' && nxt_i <= n
                     write(buf, nxt)
-                    nxt == '\n' && (line += 1)
+                    if nxt == '\n'
+                        line += 1
+                        in_str = false
+                    end
+                    prev_c = nxt
                     i = nextind(src, nxt_i)
                 else
-                    c == '"' && (in_str = false)
+                    if c == '"' || c == '\n'
+                        in_str = false
+                    end
                     c == '\n' && (line += 1)
+                    prev_c = c
                     i = nxt_i
                 end
-            elseif c == '"'
+            elseif c == '"' && !(isletter(prev_c) || isdigit(prev_c))
                 in_str = true
                 write(buf, c)
+                prev_c = c
                 i = nxt_i
-            elseif c == '/' && nxt == '/'
+            elseif c == '/' && nxt == '/' && prev_c != ':'
                 flush_seg!(:line_comment)
                 write(buf, "//")
+                prev_c = '/'
                 i = nextind(src, nxt_i)
             elseif c == '/' && nxt == '*'
                 flush_seg!(:block_comment)
                 block_depth = 1
                 write(buf, "/*")
+                prev_c = '*'
                 i = nextind(src, nxt_i)
             elseif c == '`'
                 flush_seg!(:raw)
@@ -150,10 +167,12 @@ function _split_typst_segments(src::AbstractString)::Vector{Tuple{Symbol,String,
                 end
                 raw_ticks = cnt
                 write(buf, SubString(src, i, prevind(src, j)))
+                prev_c = '`'
                 i = j
             else
                 write(buf, c)
                 c == '\n' && (line += 1)
+                prev_c = c
                 i = nxt_i
             end
         end
@@ -237,63 +256,70 @@ function flatten_typst(
     rep_raw_pat = r"(#?)rep-raw\(\s*\"([^\"]+)\"\s*\)"
     inc_pat = r"#include\s+\"([^\"]+)\""
 
-    function _process_file(fpath::String)::String
+    function _process_file(fpath::String, active::Set{String})::String
         isfile(fpath) || throw(SystemError("Typst file not found: $fpath"))
-        base_dir = dirname(abspath(fpath))
-        src = read(fpath, String)
-        segs = _split_typst_segments(src)
+        af = abspath(fpath)
+        af in active && throw(ArgumentError("Circular #include detected involving '$fpath'"))
+        push!(active, af)
+        base_dir = dirname(af)
         out = IOBuffer()
-        for (kind, text, _) in segs
-            if kind !== :code
-                write(out, text)
-                continue
-            end
-            t = replace(text, import_pat => function (m_str)
-                cap = match(import_pat, m_str).captures[1]
-                return basename(strip(cap)) == rep_base ? "" : m_str
-            end)
-            t = replace(t, rep_tbl_pat => function (m_str)
-                nm = strip(match(rep_tbl_pat, m_str).captures[1])
-                tk = "table:" * nm
-                if haskey(lookup, tk)
-                    return lookup[tk]
-                else
-                    push!(missing_keys, tk)
-                    return "#text(fill: red, strong[??$(tk)??])"
+        try
+            src = read(af, String)
+            segs = _split_typst_segments(src)
+            for (kind, text, _) in segs
+                if kind !== :code
+                    write(out, text)
+                    continue
                 end
-            end)
-            t = replace(t, rep_raw_pat => function (m_str)
-                m = match(rep_raw_pat, m_str)
-                hash_pre, k = m.captures[1], strip(m.captures[2])
-                if haskey(store.entries, k)
-                    return hash_pre * _to_typst_literal(store.entries[k].raw)
-                else
-                    push!(missing_keys, k)
-                    return "#text(fill: red, strong[??$(k)??])"
-                end
-            end)
-            t = replace(t, rep_pat => function (m_str)
-                k = strip(match(rep_pat, m_str).captures[1])
-                if haskey(lookup, k)
-                    return lookup[k]
-                else
-                    push!(missing_keys, k)
-                    return "#text(fill: red, strong[??$(k)??])"
-                end
-            end)
-            if inline_includes
-                t = replace(t, inc_pat => function (m_str)
-                    rel_inc = strip(match(inc_pat, m_str).captures[1])
-                    inc_full = isabspath(rel_inc) ? rel_inc : joinpath(base_dir, rel_inc)
-                    return _process_file(inc_full)
+                t = replace(text, import_pat => function (m_str)
+                    cap = match(import_pat, m_str).captures[1]
+                    return basename(strip(cap)) == rep_base ? "" : m_str
                 end)
+                t = replace(t, rep_tbl_pat => function (m_str)
+                    nm = strip(match(rep_tbl_pat, m_str).captures[1])
+                    tk = "table:" * nm
+                    if haskey(lookup, tk)
+                        return lookup[tk]
+                    else
+                        push!(missing_keys, tk)
+                        return "#text(fill: red, strong[??$(tk)??])"
+                    end
+                end)
+                t = replace(t, rep_raw_pat => function (m_str)
+                    m = match(rep_raw_pat, m_str)
+                    hash_pre, k = m.captures[1], strip(m.captures[2])
+                    if haskey(store.entries, k)
+                        return hash_pre * _to_typst_literal(store.entries[k].raw)
+                    else
+                        push!(missing_keys, k)
+                        return "#text(fill: red, strong[??$(k)??])"
+                    end
+                end)
+                t = replace(t, rep_pat => function (m_str)
+                    k = strip(match(rep_pat, m_str).captures[1])
+                    if haskey(lookup, k)
+                        return lookup[k]
+                    else
+                        push!(missing_keys, k)
+                        return "#text(fill: red, strong[??$(k)??])"
+                    end
+                end)
+                if inline_includes
+                    t = replace(t, inc_pat => function (m_str)
+                        rel_inc = strip(match(inc_pat, m_str).captures[1])
+                        inc_full = isabspath(rel_inc) ? rel_inc : joinpath(base_dir, rel_inc)
+                        return _process_file(inc_full, active)
+                    end)
+                end
+                write(out, t)
             end
-            write(out, t)
+        finally
+            delete!(active, af)
         end
         return String(take!(out))
     end
 
-    flattened = _process_file(String(input_typ))
+    flattened = _process_file(String(input_typ), Set{String}())
     if !isempty(missing_keys)
         uniq = unique(missing_keys)
         if strict

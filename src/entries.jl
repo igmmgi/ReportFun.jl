@@ -751,8 +751,7 @@ function render_kind(::Val{:posterior}, e::ReportEntry, ctx::RenderContext)
     pct_sym = ctx.target === :latex ? "\\%" : "%"
     pd_v = _optf(raw, "pd")
     if !isnothing(pd_v)
-        pd_pct = pd_v <= 1.0 ? 100.0 * pd_v : pd_v
-        pd_s = fmt_num(ctx, pd_pct; digits = 1, thousands = false)
+        pd_s = fmt_num(ctx, 100.0 * pd_v; digits = 1, thousands = false)
         out["pd"] = "$(pd_s)$(pct_sym)"
         out["pd_str"] = sym_eq(ctx, :pd, pd_s; unit = "%")
         _meta_bool(e, "show_pd", true) && push!(parts, out["pd_str"])
@@ -760,8 +759,7 @@ function render_kind(::Val{:posterior}, e::ReportEntry, ctx::RenderContext)
 
     rope_v = _optf(raw, "rope")
     if !isnothing(rope_v)
-        rp_pct = rope_v <= 1.0 ? 100.0 * rope_v : rope_v
-        rp_s = fmt_num(ctx, rp_pct; digits = 1, thousands = false)
+        rp_s = fmt_num(ctx, 100.0 * rope_v; digits = 1, thousands = false)
         out["rope"] = "$(rp_s)$(pct_sym)"
         out["rope_str"] = sym_eq(ctx, :ROPE, rp_s; unit = "%")
         _meta_bool(e, "show_rope", false) && push!(parts, out["rope_str"])

@@ -1,4 +1,4 @@
-# Manuscript auditing (`check_manuscript`), instant project restyling/rebuild (`render_project`),
+# Manuscript auditing (`check_manuscript`), project re-rendering (`render_project`),
 # and run-to-run store diffing (`diff_store`).
 
 # ── Fuzzy key suggestions (Levenshtein edit distance) ───────────────────────────────────
@@ -333,14 +333,27 @@ function check_manuscript(
     all_candidates = sort!(collect(valid_keys))
 
     missing_keys = NamedTuple{(:file, :line, :key, :suggestions),Tuple{String,Int,String,Vector{String}}}[]
-    used_keys = Set{String}()
+    used_entries = Set{String}()
     referenced_tables = Set{String}()
+
+    function _entry_owner(k::String)::Union{String,Nothing}
+        haskey(st.entries, k) && return k
+        dot_idx = findlast(==('.'), k)
+        while !isnothing(dot_idx) && dot_idx > 1
+            parent = k[1:(dot_idx - 1)]
+            haskey(st.entries, parent) && return parent
+            dot_idx = findprev(==('.'), k, dot_idx - 1)
+        end
+        return nothing
+    end
 
     for r in refs
         if r.key in valid_keys
-            push!(used_keys, r.key)
             if startswith(r.key, "table:")
                 push!(referenced_tables, r.key[7:end])
+            else
+                owner = _entry_owner(r.key)
+                isnothing(owner) || push!(used_entries, owner)
             end
         else
             push!(missing_keys, (file = r.file, line = r.line, key = r.key, suggestions = _suggest_keys(r.key, all_candidates)))
@@ -352,19 +365,15 @@ function check_manuscript(
         tbl = st.tables[tname]
         for rk in _extract_table_refs(tbl)
             if rk in valid_keys
-                push!(used_keys, rk)
+                owner = _entry_owner(rk)
+                isnothing(owner) || push!(used_entries, owner)
             else
                 push!(missing_keys, (file = "table:$(tname)", line = 0, key = rk, suggestions = _suggest_keys(rk, all_candidates)))
             end
         end
     end
 
-    unused_entries = String[]
-    for k in sort!(collect(keys(st.entries)))
-        prefix = k * "."
-        is_used = (k in used_keys) || any(uk -> startswith(uk, prefix), used_keys)
-        is_used || push!(unused_entries, k)
-    end
+    unused_entries = sort!([k for k in keys(st.entries) if !(k in used_entries)])
     unused_tables = sort!([t for t in keys(st.tables) if !(t in referenced_tables)])
 
     audit = ManuscriptAudit(isempty(missing_keys), files, refs, missing_keys, unused_entries, unused_tables)
@@ -382,7 +391,7 @@ function check_manuscript(
     return audit
 end
 
-# ── Instant project restyle & rebuild (`render_project`) ────────────────────────────────
+# ── Project re-rendering (`render_project`) ─────────────────────────────────────────────
 
 """
     render_project(path::AbstractString = ".";

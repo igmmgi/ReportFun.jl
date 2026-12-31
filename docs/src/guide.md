@@ -156,14 +156,14 @@ Every `p`-bearing entry exposes `.stars` (`***`, `**`, `*`, or `sig_ns`, configu
 and `format_p(p; stars = :only)` returns plain stars. Store-free helpers `ReportFun.format_num`,
 `ReportFun.format_ci`, and `ReportFun.format_stat` format one-off values without touching a store.
 
-### Batch descriptives and `Effects.jl` tables
+### Batch descriptives and contrast tables
 
-Pass `key_cols` when piping a grouped summary `DataFrame` into `report!` to record every row as a
-keyed `:descriptive` entry (auto-recognizing `:mean`/`:M`, `:sd`/`:SD`, `:sem`/`:SE`/`:err`,
-`:median`/`:Mdn`, `:iqr`, `:q1`/`:q3`, `:min`, `:max`, `:Lower`/`:Upper`/`:lower`/`:upper`,
-`:n`/`:N`, or custom `col_map`). `Effects.emmeans` and `Effects.empairs` `DataFrame`s are detected
-automatically (recording `:descriptive` entries for `emmeans` and `:ttest` / `:regression` contrast
-entries for `empairs`):
+Pass `key_cols` when piping a summary `DataFrame` into `report!` to record each row as a keyed
+`:descriptive` entry (matching common column names such as `:mean`/`:M`, `:sd`/`:SD`,
+`:sem`/`:SE`/`:err`, `:median`/`:Mdn`, `:iqr`, `:q1`/`:q3`, `:min`, `:max`,
+`:Lower`/`:Upper`/`:lower`/`:upper`, `:n`/`:N`, or custom `col_map`). Tables with contrast columns
+(`:t` + `Pr(>|t|)` or `:z` + `Pr(>|z|)` alongside `:err`/`:SE`/`:se`, such as `Effects.empairs`
+output) are recorded as `:ttest` (finite `dof`) or `:regression` (`z` / infinite `dof`) entries:
 
 ```julia
 cells |> report!("cells";
@@ -182,13 +182,13 @@ Extensions load automatically when the corresponding package is loaded:
 - **`AnovaFun.jl`**: `AnovaResult` (with `sphericity`, `epsilon_type`, `jackknife`, `table`), `EmmeansResult`, `PairwiseResult`, `paired_ttest`, `independent_ttest`.
 - **`MixedModels.jl`**: `MixedModel` fixed effects (with `include_fit = true` for `n_obs`, `aic`, `bic`, `loglik`, `deviance`, `n_groups.<factor>`, and `warn_singular = true` by default), `likelihoodratiotest(m1, m2, ...)` (`:chisq` entries + `ReportTable`), and `VarCorr(m)` (random-effects SDs/correlations + `ReportTable`).
 - **`GLM.jl` / `StatsModels.jl`**: `LinearModel` / `GeneralizedLinearModel` (with `include_fit = true` adding `n_obs`, `aic`, `bic`, `deviance`, `loglik`, and omnibus `f_test` for OLS), `ftest(m.model)` (`SingleFTestResult`), `ftest(m1.model, m2.model, ...)` (`FTestResult` + `ReportTable`), and `lrtest(g1, g2, ...)` (`LRTestResult` + `ReportTable`).
-- **`HypothesisTests.jl`**: one- and two-sample `TTest` and `ZTest`, `CorrelationTest`, `MannWhitneyUTest`, `SignedRankTest`, `KruskalWallisTest`, `PowerDivergenceTest` (`ChisqTest`), `BinomialTest`, `FisherExactTest`, `OneWayANOVATest`, `LeveneTest`, `BrownForsytheTest`, `FlignerKilleenTest`, `VarianceFTest`, `BartlettTest`, `ShapiroWilkTest`, `KSTest`, `SignTest`, `JarqueBeraTest`, and `OneSampleADTest`.
+- **`HypothesisTests.jl`**: one- and two-sample `TTest` and `ZTest`, `CorrelationTest`, `MannWhitneyUTest`, `SignedRankTest`, `KruskalWallisTest`, `PowerDivergenceTest` (`ChisqTest`), `BinomialTest`, `FisherExactTest`, `OneWayANOVATest`, `LeveneTest`, `BrownForsytheTest`, `FlignerKilleenTest`, `VarianceFTest`, `BartlettTest` (covariance-matrix equality), `ShapiroWilkTest`, `KSTest`, `SignTest`, `JarqueBeraTest`, and `OneSampleADTest`.
 - **`StatsBase.jl`**: `summarystats(x)` (`SummaryStats`) recorded as a `:descriptive` entry (`mean`, `sd`, `median`, `q1`, `q3`, `iqr`, `min`, `max`, valid `n`).
 
 ### Bayesian posterior summaries
 
-Record posterior point estimates and intervals from any Bayesian workflow (e.g. Turing / MCMCChains /
-Stan) using keywords or a `NamedTuple`:
+Record posterior point estimates and intervals (e.g. from Turing, MCMCChains, or Stan) using
+keywords or a `NamedTuple`. `pd` and `rope` are proportions in `[0, 1]` and render as percentages:
 
 ```julia
 report!("post.cond";
@@ -204,8 +204,8 @@ report!("post.cond";
 
 ### From statistical models and ANOVAs
 
-`ReportTable` builds publication tables directly from `AnovaFun`, `GLM`, and `MixedModels` objects,
-preserving full precision so tables adapt automatically when rendered under another style:
+`ReportTable` builds formatted tables directly from `AnovaFun`, `GLM`, and `MixedModels` objects,
+preserving full precision so tables adapt when rendered under another style:
 
 ```julia
 # Single ANOVA (auto-places F(df1, df2) in header when df match, or uses a df column otherwise)
@@ -359,7 +359,7 @@ audit = check_manuscript("manuscript/manuscript.tex")   # auto-discovers ReportF
 check_manuscript("manuscript/"; strict = true)          # throws on missing keys (with typo suggestions)
 ```
 
-- **Instant restyle / rebuild** without re-running analysis scripts (e.g. after changing `style` in `ReportFun.toml` from `"APA7"` to `"Nature"`):
+- **Re-render / change style** without re-running analysis scripts (e.g. after changing `style` in `ReportFun.toml` from `"APA7"` to `"Nature"`):
 
 ```julia
 render_project()                                        # re-renders from ReportFun.toml + stats.json

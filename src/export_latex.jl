@@ -10,7 +10,7 @@
 
 Export all entries (and automatic sub-keys) in `store` (defaulting to the active store) to
 `tex_path` using `\\csname`-backed LaTeX macros (`\\rep{key}`) so keys containing dots,
-underscores, colons, hyphens, and digits work seamlessly across prose, captions, and tables.
+underscores, colons, hyphens, and digits work across prose, captions, and tables.
 
 If `tables_dir` is provided, each registered [`ReportTable`](@ref) is also written to
 `joinpath(tables_dir, "<name>.tex")`.
@@ -140,49 +140,56 @@ function flatten_latex(
     macro_pat = Regex("\\\\" * macro_name * "\\{([^\\{\\}]+)\\}")
     input_pat = r"\\(?:input|include)\{([^\{\}]+)\}"
 
-    function _process_file(fpath::String)::String
+    function _process_file(fpath::String, active::Set{String})::String
         isfile(fpath) || throw(SystemError("LaTeX file not found: $fpath"))
-        base_dir = dirname(abspath(fpath))
+        af = abspath(fpath)
+        af in active && throw(ArgumentError("Circular \\input/\\include detected involving '$fpath'"))
+        push!(active, af)
+        base_dir = dirname(af)
         out_lines = String[]
 
-        for raw_line in eachline(fpath)
-            code, comment = _split_latex_comment(raw_line)
+        try
+            for raw_line in eachline(af)
+                code, comment = _split_latex_comment(raw_line)
 
-            # Expand \rep{key} on uncommented code first (before inlining child files)
-            code = replace(code, macro_pat => function (m_str)
-                k = strip(match(macro_pat, m_str).captures[1])
-                if haskey(lookup, k)
-                    return lookup[k]
-                else
-                    push!(missing_keys, k)
-                    return "\\textbf{??\\texttt{\\detokenize{$(k)}}??}"
-                end
-            end)
+                # Expand \rep{key} on uncommented code first (before inlining child files)
+                code = replace(code, macro_pat => function (m_str)
+                    k = strip(match(macro_pat, m_str).captures[1])
+                    if haskey(lookup, k)
+                        return lookup[k]
+                    else
+                        push!(missing_keys, k)
+                        return "\\textbf{??\\texttt{\\detokenize{$(k)}}??}"
+                    end
+                end)
 
-            # Remove \input{stats} / \include{stats}, and optionally inline child .tex files
-            skip_line = false
-            code = replace(code, input_pat => function (m_str)
-                cap = match(input_pat, m_str).captures[1]
-                bname = basename(strip(cap))
-                if bname in stats_set || strip(cap) in stats_set
-                    skip_line = isempty(strip(replace(code, m_str => ""))) && isempty(comment)
-                    return ""
-                elseif inline_inputs
-                    inc_rel = endswith(strip(cap), ".tex") ? strip(cap) : strip(cap) * ".tex"
-                    inc_full = isabspath(inc_rel) ? inc_rel : joinpath(base_dir, inc_rel)
-                    return _process_file(inc_full)
-                else
-                    return m_str
-                end
-            end)
-            skip_line && continue
+                # Remove \input{stats} / \include{stats}, and optionally inline child .tex files
+                skip_line = false
+                code = replace(code, input_pat => function (m_str)
+                    cap = match(input_pat, m_str).captures[1]
+                    bname = basename(strip(cap))
+                    if bname in stats_set || strip(cap) in stats_set
+                        skip_line = isempty(strip(replace(code, m_str => ""))) && isempty(comment)
+                        return ""
+                    elseif inline_inputs
+                        inc_rel = endswith(strip(cap), ".tex") ? strip(cap) : strip(cap) * ".tex"
+                        inc_full = isabspath(inc_rel) ? inc_rel : joinpath(base_dir, inc_rel)
+                        return _process_file(inc_full, active)
+                    else
+                        return m_str
+                    end
+                end)
+                skip_line && continue
 
-            push!(out_lines, code * comment)
+                push!(out_lines, code * comment)
+            end
+        finally
+            delete!(active, af)
         end
         return join(out_lines, "\n")
     end
 
-    flattened = _process_file(String(input_tex)) * "\n"
+    flattened = _process_file(String(input_tex), Set{String}()) * "\n"
     if !isempty(missing_keys)
         uniq = unique(missing_keys)
         if strict

@@ -1796,12 +1796,107 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
         @test report(st, "post.hdi.ess_str"; target = :text) == "ESS = 3,420"
 
         # CrI + mean + show_pd = false + show_rhat + show_ess + NamedTuple pipe
-        (mean = -1.25, cri = (-2.10, -0.40), pd = 99.2, rhat = 1.000, ess = 4100) |>
+        (mean = -1.25, cri = (-2.10, -0.40), pd = 0.992, rhat = 1.000, ess = 4100) |>
             report!(st, "post.cri"; show_pd = false, show_rhat = true, show_ess = true)
         cri_txt = report(st, "post.cri"; target = :text)
         @test occursin("M = −1.25, 95% CrI [−2.10, −0.40], Rhat = 1.000, ESS = 4,100", cri_txt)
         @test !occursin("pd =", cri_txt)
         @test report(st, "post.cri.pd"; target = :text) == "99.2%"
+        # Strict [0, 1] proportion validation for pd and rope (no silent percentage guessing)
+        @test_throws ArgumentError report!(st, "post.bad_pd"; median = 0.1, pd = 99.2)
+        @test_throws ArgumentError report!(st, "post.bad_rope"; median = 0.1, rope = 1.5)
+        @test_throws ArgumentError report!(st, "post.neg_rope"; median = 0.1, rope = -0.1)
+
+        # Contrast DataFrame with explicit :z and Pr(>|z|) columns
+        eff_pw_zcol = DataFrame(
+            cond = ["A > B"],
+            est = [1.20],
+            SE = [0.35],
+            z = [3.43],
+            var"Pr(>|z|)" = [0.0006],
+        )
+        eff_pw_zcol |> report!(st, "eff.pw_zcol"; key_cols = :cond)
+        @test occursin("z = 3.43", report(st, "eff.pw_zcol.a_vs_b"; target = :text))
+        @test occursin("p < .001", report(st, "eff.pw_zcol.a_vs_b"; target = :text))
+
+        # BinomialTest tail kwarg
+        BinomialTest(34, 47) |> report!(st, "ht.binom_r"; tail = :right)
+        BinomialTest(34, 47) |> report!(st, "ht.binom_b"; tail = :both)
+        @test st.entries["ht.binom_r"].raw["p"] < st.entries["ht.binom_b"].raw["p"]
+
+        # GLMM include_fit & reversed-order LRT signed Δdf in table vs positive df in chisq
+        glmm_mm = fit(MixedModel, @formula(b ~ 1 + x1 + (1 | g)), df_mm, Bernoulli(); progress = false)
+        glmm_mm |> report!(st, "glmm_fit"; include_fit = true, warn_singular = false)
+        @test report(st, "glmm_fit.n_obs") == "96" && report(st, "glmm_fit.n_groups.g") == "12"
+        @test haskey(st, "glmm_fit.aic") && haskey(st, "glmm_fit.bic")
+        lrt_rev = MixedModels.likelihoodratiotest(mm1, mm0)
+        report!(st, "mm_lrt_rev", lrt_rev; table = true)
+        @test startswith(report(st, "mm_lrt_rev"; target = :text), "chi^2(1, N = 96) = ")
+        @test occursin("−1", render_table(st, "mm_lrt_rev"; target = :text))
+
+        # Localized style.ci_label propagation into AnovaFun tables & DataFrame report!
+        de = APA7(decimal_mark = ",", ci_sep = "; ", ci_label = "-KI", note_label = "Anmerkung.")
+        st_de = ReportFun.ReportStore(; style = de)
+        df_aov_de = DataFrame(
+            id = repeat(1:10, 2),
+            cond = vcat(fill("A", 10), fill("B", 10)),
+            y = vcat(randn(rng, 10), randn(rng, 10) .+ 1.2),
+        )
+        aov_de = anova(df_aov_de, :y, :id; within = [:cond])
+        em_de = emmeans(aov_de)
+        pw_de = AnovaFun.pairwise(em_de)
+        @test occursin("95%-KI", render_table(ReportTable(em_de; columns = [:M, :CI], style = de); style = de, target = :text))
+        @test occursin("95%-KI", render_table(ReportTable(pw_de; style = de); style = de, target = :text))
+        DataFrame(g = ["A"], lo = [1.0], hi = [2.0]) |>
+            report!(st_de, "de_ci_tbl"; combine_cols = [(:lo, :hi) => :ci])
+        @test occursin("95%-KI", render_table(st_de, "de_ci_tbl"; target = :text))
+
+        # Audit/flattener regression tests: Typst URL & prose quotes, circular includes, prefix unused-entry bug
+        mktempdir() do dir
+            jp = joinpath(dir, "reg.json")
+            sr = ReportFun.ReportStore(jp; source = "reg")
+            report!(sr, "foo", 10)
+            report!(sr, "foo.bar", 20)
+            ReportFun.save!(sr)
+
+            # Prefix unused-entry bug: citing only foo.bar must still flag foo as unused
+            t_pref = joinpath(dir, "pref.tex")
+            write(t_pref, "Only \\rep{foo.bar}.\n")
+            aud_pref = check_manuscript(t_pref; store = sr)
+            @test aud_pref.ok && aud_pref.unused_entries == ["foo"]
+
+            # Typst segmenter: https:// URL and 24" prose quote must not swallow #rep or break // comments
+            typ_edge = joinpath(dir, "edge.typ")
+            write(typ_edge, """
+            #import "rep.typ": rep
+            See https://example.com and #rep("foo") on a 24" monitor with #rep("foo.bar"). // #rep("ignored.comment")
+            An unclosed "quote on line 3
+            Next line still expands #rep("foo") // #rep("ignored.line4")
+            """)
+            aud_edge = check_manuscript(typ_edge; store = sr)
+            @test aud_edge.ok && isempty(aud_edge.unused_entries)
+            flat_edge = flatten_typst(typ_edge, sr)
+            @test occursin("https://example.com and 10 on a 24\" monitor with 20.", flat_edge)
+            @test occursin("// #rep(\"ignored.comment\")", flat_edge)
+            @test occursin("Next line still expands 10 // #rep(\"ignored.line4\")", flat_edge)
+
+            # Circular \input / #include throws ArgumentError (and duplicate non-circular include is allowed)
+            write(joinpath(dir, "cyc_a.tex"), "\\input{cyc_b}\n")
+            write(joinpath(dir, "cyc_b.tex"), "\\input{cyc_a}\n")
+            @test_throws ArgumentError flatten_latex(joinpath(dir, "cyc_a.tex"), sr; inline_inputs = true)
+
+            write(joinpath(dir, "leaf.tex"), "Val=\\rep{foo}")
+            write(joinpath(dir, "dup.tex"), "\\input{leaf}\n\\input{leaf}\n")
+            @test count("Val=10", flatten_latex(joinpath(dir, "dup.tex"), sr; inline_inputs = true)) == 2
+
+            write(joinpath(dir, "cyc_a.typ"), "#include \"cyc_b.typ\"\n")
+            write(joinpath(dir, "cyc_b.typ"), "#include \"cyc_a.typ\"\n")
+            @test_throws ArgumentError flatten_typst(joinpath(dir, "cyc_a.typ"), sr; inline_includes = true)
+
+            write(joinpath(dir, "leaf.typ"), "Val=#rep(\"foo\")")
+            write(joinpath(dir, "dup.typ"), "#include \"leaf.typ\"\n#include \"leaf.typ\"\n")
+            @test count("Val=10", flatten_typst(joinpath(dir, "dup.typ"), sr; inline_includes = true)) == 2
+        end
 
         # Lossless JSON round-trip of all new entry kinds & table builders
         mktempdir() do dir

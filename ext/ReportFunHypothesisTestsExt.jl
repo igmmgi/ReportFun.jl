@@ -10,8 +10,9 @@ function _safe_confint(test, level::Float64)
         lo, hi = confint(test; level = level)
         flo, fhi = Float64(lo), Float64(hi)
         return (isfinite(flo) && isfinite(fhi)) ? (flo, fhi) : nothing
-    catch
-        return nothing
+    catch e
+        e isa Union{MethodError,ArgumentError,DomainError} && return nothing
+        rethrow()
     end
 end
 
@@ -110,8 +111,14 @@ function ReportFun.report!(store::ReportStore, key::AbstractString, test::Hypoth
     return test
 end
 
-function ReportFun.report!(store::ReportStore, key::AbstractString, test::HypothesisTests.BinomialTest; digits::Integer = 1)
-    report!(store, key; count = test.x, total = test.n, p = pvalue(test), digits = digits)
+function ReportFun.report!(
+    store::ReportStore,
+    key::AbstractString,
+    test::HypothesisTests.BinomialTest;
+    tail::Symbol = :both,
+    digits::Integer = 1,
+)
+    report!(store, key; count = test.x, total = test.n, p = pvalue(test; tail = tail), digits = digits)
     return test
 end
 

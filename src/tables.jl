@@ -226,7 +226,7 @@ end
     ReportTable(name, table_source; kwargs...)
     ReportTable(models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...)
 
-Construct a publication-ready statistical table from explicit rows (supporting [`ReportRef`](@ref)
+Construct a formatted statistical table from explicit rows (supporting [`ReportRef`](@ref)
 cells, `nothing`/`missing` em-dash placeholders, and [`TableGroupRow`](@ref) section headers),
 from any `Tables.jl`-compatible table (e.g. `DataFrame`, `Vector{<:NamedTuple}`), or directly from
 statistical results (`AnovaResult`, `EmmeansResult`, `PairwiseResult`, `GLM`, `MixedModel`, or
@@ -729,6 +729,67 @@ end
 ReportTable(models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...) = ReportTable("", models; kwargs...)
 function ReportTable(name::AbstractString, models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...)
     return _build_multimodel_table(name, models; kwargs...)
+end
+
+function _build_lrt_table(
+    name::AbstractString,
+    lrt,
+    mnames::Vector{String};
+    include_stars::Union{Bool,Symbol} = false,
+    caption = "",
+    label::AbstractString = "",
+    note = :auto,
+    style::AbstractReportStyle = APA7(),
+    align::Union{AbstractVector{Symbol},Nothing} = nothing,
+    kwargs...,
+)::ReportTable
+    n_models = length(mnames)
+    n_models >= 2 || throw(ArgumentError("Likelihood-ratio test requires at least 2 models"))
+    stars_mode = _check_stars_mode(include_stars)
+
+    hdrs = Any["Model", :df, ("Δ", :df), "LogLik", "Deviance", :chisq, :p]
+    al = Symbol[:l, :r, :r, :r, :r, :r, :r]
+    if stars_mode === :column
+        push!(hdrs, ""); push!(al, :l)
+    end
+
+    rows = Any[]
+    for i in 1:n_models
+        row = Any[
+            mnames[i],
+            _num_cell(lrt.dof[i]; is_int = true),
+            i == 1 ? nothing : _num_cell(lrt.dof[i] - lrt.dof[i - 1]; is_int = true),
+            _num_cell(lrt.loglikelihood[i]; digits = 1),
+            _num_cell(lrt.deviance[i]; digits = 1),
+        ]
+        if i == 1
+            push!(row, nothing, nothing)
+            stars_mode === :column && push!(row, "")
+        else
+            chi = 2.0 * abs(Float64(lrt.loglikelihood[i]) - Float64(lrt.loglikelihood[i - 1]))
+            pv = Float64(lrt.pval[i])
+            push!(row, _num_cell(chi; digits_kind = "stat"))
+            push!(row, _num_cell(pv; is_p = true, attach_stars = (stars_mode === :attach)))
+            stars_mode === :column && push!(row, _num_cell(pv; is_stars = true))
+        end
+        push!(rows, row)
+    end
+
+    resolved_note = if note === :auto
+        ctx_t = RenderContext(style, :text)
+        sentences = Vector{Any}[Any[:N, " = $(fmt_int(ctx_t, lrt.nobs))."]]
+        stars_mode !== :none && push!(sentences, _stars_note_parts(style))
+        _join_note_sentences(sentences)
+    else
+        note
+    end
+
+    return ReportTable(
+        name, hdrs, rows;
+        align = isnothing(align) ? al : align,
+        caption = caption, label = label, note = resolved_note,
+        kwargs...,
+    )
 end
 
 # ── Target-agnostic text rendering ──────────────────────────────────────────────────────

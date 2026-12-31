@@ -424,12 +424,12 @@ function _filter_emmeans_rows(em::AnovaFun.EmmeansResult; effect = nothing, incl
     return [r for r in eachrow(em.means) if include_grand_mean || string(r.Effect) != "Grand Mean"]
 end
 
-function _emmeans_col_header(col::Symbol, pct::Int)
+function _emmeans_col_header(col::Symbol, style::ReportFun.AbstractReportStyle, level::Real)
     col === :N && return :N
     col === :M && return :M
     col === :SD && return :SD
     col === :SE && return :SE
-    col === :CI && return "$(pct)% CI"
+    col === :CI && return ReportFun._ci_header_label(style; level = level)
     col === :Lower && return "Lower"
     col === :Upper && return "Upper"
     throw(ArgumentError("Unsupported EmmeansResult column :$col. Expected one of :N, :M, :SD, :SE, :CI, :Lower, :Upper."))
@@ -462,12 +462,15 @@ function _emmeans_formatted_cell(r, format::Symbol, digits::Int, signed::Bool)
     throw(ArgumentError("Unsupported EmmeansResult format :$format. Expected :columns, :m_sd, :m_se, :m_ci, or :m_only."))
 end
 
-function _emmeans_format_label(format::Symbol, pct::Int, unit::AbstractString = "")
+function _emmeans_format_label(format::Symbol, style::ReportFun.AbstractReportStyle, level::Real, unit::AbstractString = "")
     us = isempty(unit) ? "" : " [$(unit)]"
     format === :m_only && return isempty(unit) ? :M : (:M, us)
     format === :m_sd && return isempty(unit) ? (:M, " (", :SD, ")") : (:M, " (", :SD, ")", us)
     format === :m_se && return isempty(unit) ? (:M, " (", :SE, ")") : (:M, " (", :SE, ")", us)
-    format === :m_ci && return isempty(unit) ? (:M, " [$(pct)% CI]") : (:M, " [$(pct)% CI]", us)
+    if format === :m_ci
+        ci_lbl = ReportFun._ci_header_label(style; level = level)
+        return isempty(unit) ? (:M, " [$(ci_lbl)]") : (:M, " [$(ci_lbl)]", us)
+    end
     throw(ArgumentError("Unsupported EmmeansResult format :$format"))
 end
 
@@ -509,12 +512,11 @@ function ReportFun.ReportTable(
     frows = _filter_emmeans_rows(em; effect = effect, include_grand_mean = include_grand_mean)
     isempty(frows) && throw(ArgumentError("No rows in EmmeansResult to build ReportTable"))
     skel = _emmeans_skeleton(frows, split_levels)
-    pct = round(Int, 100 * em.level)
 
     val_hdrs = if format === :columns
-        Any[_emmeans_col_header(c, pct) for c in columns]
+        Any[_emmeans_col_header(c, style, em.level) for c in columns]
     else
-        Any[_emmeans_format_label(format, pct, unit)]
+        Any[_emmeans_format_label(format, style, em.level, unit)]
     end
     hdrs = vcat(skel.lead_headers, val_hdrs)
     al = vcat(fill(:l, length(skel.lead_headers)), fill(:r, length(val_hdrs)))
@@ -589,16 +591,15 @@ function _build_multi_emmeans_table(
     subh = format === :columns ? nothing : Any[fill("", nlead)...]
     spans = Pair{Any,UnitRange{Int}}[]
     for (dv_lbl, em) in labeled_ems
-        pct = round(Int, 100 * em.level)
         if format === :columns
             start_c = length(hdrs) + 1
             for c in columns
-                push!(hdrs, _emmeans_col_header(c, pct))
+                push!(hdrs, _emmeans_col_header(c, style, em.level))
             end
             push!(spans, dv_lbl => (start_c:length(hdrs)))
         else
             push!(hdrs, dv_lbl)
-            push!(subh, _emmeans_format_label(format, pct))
+            push!(subh, _emmeans_format_label(format, style, em.level))
         end
     end
     al = vcat(fill(:l, nlead), fill(:r, length(hdrs) - nlead))
@@ -838,8 +839,7 @@ function ReportFun.ReportTable(
         push!(hdrs, ""); push!(al, :l)
     end
     if has_ci
-        pct = round(Int, 100 * ReportFun.style_config(style).ci_level)
-        push!(hdrs, "$(pct)% CI"); push!(al, :r)
+        push!(hdrs, ReportFun._ci_header_label(style)); push!(al, :r)
     end
 
     rows = Any[]

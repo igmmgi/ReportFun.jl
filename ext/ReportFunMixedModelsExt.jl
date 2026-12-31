@@ -5,6 +5,16 @@ using ReportFun
 using ReportFun: OrderedDict, ReportStore, ReportTable
 using StatsAPI
 
+function _opt_fit(f, m)::Union{Float64,Nothing}
+    try
+        v = Float64(f(m))
+        return isfinite(v) ? v : nothing
+    catch e
+        e isa Union{MethodError,ArgumentError} && return nothing
+        rethrow()
+    end
+end
+
 function _exp_ratio_label(m::MixedModels.MixedModel)::Union{Symbol,Nothing}
     m isa MixedModels.GeneralizedLinearMixedModel || return nothing
     lnk = nameof(typeof(m.resp.link))
@@ -101,8 +111,8 @@ function ReportFun._model_table_spec(m::MixedModels.MixedModel, level::Real)
         n_obs = Int(nobs(m)),
         r2 = nothing,
         adj_r2 = nothing,
-        aic = try Float64(aic(m)) catch; nothing end,
-        bic = try Float64(bic(m)) catch; nothing end,
+        aic = _opt_fit(aic, m),
+        bic = _opt_fit(bic, m),
         is_singular = Bool(MixedModels.issingular(m)),
     )
 end
@@ -129,8 +139,7 @@ Record fixed effects (`b`, `SE`, `z`, `p`, and Wald CI from `confint(m)`). Pass 
 effects under `"\$key.<term>"`. Logistic/log-link GLMMs also expose `.or`/`.irr`/`.rr` sub-keys.
 Set `include_fit = true` (when `term === nothing`) to also record `n_obs`, `aic`, `bic`, `loglik`,
 `deviance`, and grouping-factor counts `n_groups.<factor>`. When `warn_singular = true` (default),
-a warning is logged if `MixedModels.issingular(m)` is `true`.
-Pass `table = true` (or a table name) to also record a formatted regression [`ReportTable`](@ref).
+logs a warning if `MixedModels.issingular(m)` is `true`.
 """
 function ReportFun.report!(
     store::ReportStore,
@@ -151,10 +160,10 @@ function ReportFun.report!(
     if include_fit && isnothing(term)
         pre = isempty(key) ? "" : key * "."
         report!(store, pre * "n_obs", Int(nobs(m)))
-        try report!(store, pre * "aic", Float64(aic(m)); digits = 1) catch end
-        try report!(store, pre * "bic", Float64(bic(m)); digits = 1) catch end
-        try report!(store, pre * "loglik", Float64(loglikelihood(m)); digits = 2) catch end
-        try report!(store, pre * "deviance", Float64(deviance(m)); digits = 2) catch end
+        for (nm, fn, dig) in (("aic", aic, 1), ("bic", bic, 1), ("loglik", loglikelihood, 2), ("deviance", deviance, 2))
+            v = _opt_fit(fn, m)
+            isnothing(v) || report!(store, pre * nm, v; digits = dig)
+        end
         seen_grp = Set{String}()
         for rt in m.reterms
             g = ReportFun._slugify(string(MixedModels.fname(rt)))
@@ -187,84 +196,15 @@ end
 
 ReportFun.ReportTable(lrt::MixedModels.LikelihoodRatioTest; kwargs...) = ReportTable("", lrt; kwargs...)
 
-"""
-    ReportTable([name,] lrt::MixedModels.LikelihoodRatioTest; model_names = nothing,
-                include_stars = false, caption = "", label = "", note = :auto, style = APA7(), kwargs...)
-
-Build a publication model-comparison table from `MixedModels.likelihoodratiotest(m1, m2, ...)`.
-Pass `model_names = ["Null", "Full"]` or `model_names = :formulas`.
-"""
 function ReportFun.ReportTable(
     name::AbstractString,
     lrt::MixedModels.LikelihoodRatioTest{N};
     model_names = nothing,
-    include_stars::Union{Bool,Symbol} = false,
-    caption = "",
-    label::AbstractString = "",
-    note = :auto,
-    style::ReportFun.AbstractReportStyle = APA7(),
-    align::Union{AbstractVector{Symbol},Nothing} = nothing,
     kwargs...,
 ) where {N}
-    N >= 2 || throw(ArgumentError("LikelihoodRatioTest requires at least 2 models"))
-    stars_mode = ReportFun._check_stars_mode(include_stars)
-    mnames = _lrt_model_names(lrt, model_names)
-
-    hdrs = Any["Model", :df, ("Δ", :df), "LogLik", "Deviance", :chisq, :p]
-    al = Symbol[:l, :r, :r, :r, :r, :r, :r]
-    if stars_mode === :column
-        push!(hdrs, ""); push!(al, :l)
-    end
-
-    rows = Any[]
-    for i in 1:N
-        row = Any[
-            mnames[i],
-            ReportFun._num_cell(lrt.dof[i]; is_int = true),
-            i == 1 ? nothing : ReportFun._num_cell(abs(lrt.dof[i] - lrt.dof[i - 1]); is_int = true),
-            ReportFun._num_cell(lrt.loglikelihood[i]; digits = 1),
-            ReportFun._num_cell(lrt.deviance[i]; digits = 1),
-        ]
-        if i == 1
-            push!(row, nothing, nothing)
-            stars_mode === :column && push!(row, "")
-        else
-            chi = 2.0 * abs(Float64(lrt.loglikelihood[i]) - Float64(lrt.loglikelihood[i - 1]))
-            pv = Float64(lrt.pval[i])
-            push!(row, ReportFun._num_cell(chi; digits_kind = "stat"))
-            push!(row, ReportFun._num_cell(pv; is_p = true, attach_stars = (stars_mode === :attach)))
-            stars_mode === :column && push!(row, ReportFun._num_cell(pv; is_stars = true))
-        end
-        push!(rows, row)
-    end
-
-    resolved_note = if note === :auto
-        ctx_t = ReportFun.RenderContext(style, :text)
-        sentences = Vector{Any}[Any[:N, " = $(ReportFun.fmt_int(ctx_t, lrt.nobs))."]]
-        stars_mode !== :none && push!(sentences, ReportFun._stars_note_parts(style))
-        ReportFun._join_note_sentences(sentences)
-    else
-        note
-    end
-
-    return ReportTable(
-        name, hdrs, rows;
-        align = isnothing(align) ? al : align,
-        caption = caption, label = label, note = resolved_note,
-        kwargs...,
-    )
+    return ReportFun._build_lrt_table(name, lrt, _lrt_model_names(lrt, model_names); kwargs...)
 end
 
-"""
-    report!(store, key, lrt::MixedModels.LikelihoodRatioTest; comparison = nothing,
-            names = nothing, table = false, table_kwargs = (;)) -> lrt
-
-Record likelihood-ratio test results as `:chisq` entries (`χ²(Δdf, N = ...)`, `p`).
-For 2 models (or when `comparison::Int` selects step `i` comparing model `i+1` vs `i`), records
-directly under `key`. For 3+ models without `comparison`, records each sequential comparison under
-`"\$key.<name>"` (default `m2_vs_m1`, `m3_vs_m2`, …). Pass `table = true` (or a table name) to
-also record a model-comparison [`ReportTable`](@ref).
-"""
 function ReportFun.report!(
     store::ReportStore,
     key::AbstractString,
@@ -274,51 +214,17 @@ function ReportFun.report!(
     table::Union{Bool,AbstractString} = false,
     table_kwargs::NamedTuple = (;),
 ) where {N}
-    N >= 2 || throw(ArgumentError("LikelihoodRatioTest requires at least 2 models"))
-    n_cmp = N - 1
-    function _rec_step(k::AbstractString, idx::Int)
-        chi = 2.0 * abs(Float64(lrt.loglikelihood[idx + 1]) - Float64(lrt.loglikelihood[idx]))
-        ddf = abs(Int(lrt.dof[idx + 1]) - Int(lrt.dof[idx]))
-        ReportFun._record_chisq!(store, k; chisq = chi, df = ddf, p = Float64(lrt.pval[idx + 1]), n = Int(lrt.nobs))
-    end
-    if !isnothing(comparison)
-        idx = Int(comparison)
-        (1 <= idx <= n_cmp) || throw(BoundsError(1:n_cmp, idx))
-        _rec_step(key, idx)
-    elseif n_cmp == 1
-        _rec_step(key, 1)
-    else
-        step_names = if isnothing(names)
-            String["m$(idx + 1)_vs_m$(idx)" for idx in 1:n_cmp]
-        else
-            length(names) == n_cmp ||
-                throw(ArgumentError("`names` length ($(length(names))) must match number of comparisons ($n_cmp)"))
-            String[ReportFun._slugify(s) for s in names]
-        end
-        pre = isempty(key) ? "" : key * "."
-        for idx in 1:n_cmp
-            _rec_step(pre * step_names[idx], idx)
-        end
-    end
-    if table !== false
-        tname = table === true ? (isempty(key) ? "lrt" : String(key)) : String(table)
-        tbl = ReportTable(tname, lrt; style = store.style, table_kwargs...)
-        ReportFun._put_table!(store, tbl)
-    end
-    return lrt
+    return ReportFun._record_lrt!(
+        store, key, lrt;
+        n_models = N, comparison = comparison, names = names,
+        table = table, table_kwargs = table_kwargs, default_table_name = "lrt",
+    )
 end
 
 # ── VarCorr (Random-Effects Variance Components) ────────────────────────────────────────
 
 ReportFun.ReportTable(vc::MixedModels.VarCorr; kwargs...) = ReportTable("", vc; kwargs...)
 
-"""
-    ReportTable([name,] vc::MixedModels.VarCorr; digits = 2, group_map = nothing,
-                term_map = nothing, caption = "", label = "", note = "", kwargs...)
-
-Build a publication variance-components table (`Group | Term | Variance | SD [| Corr.]`) from
-`MixedModels.VarCorr(m)`.
-"""
 function ReportFun.ReportTable(
     name::AbstractString,
     vc::MixedModels.VarCorr;
@@ -402,15 +308,6 @@ function ReportFun.ReportTable(
     )
 end
 
-"""
-    report!(store, key, vc::MixedModels.VarCorr; digits = nothing, unit = "",
-            table = false, table_kwargs = (;)) -> vc
-
-Record random-effects standard deviations (`SD`) under `"\$key.<group>.<term>"` (plus
-`"\$key.<group>.corr_<t1>_<t2>"` for non-zero random-effects correlations and `"\$key.residual"`
-when a residual SD is present). Pass `table = true` (or a table name) to also record a
-variance-components [`ReportTable`](@ref).
-"""
 function ReportFun.report!(
     store::ReportStore,
     key::AbstractString,

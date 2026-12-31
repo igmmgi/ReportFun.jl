@@ -722,6 +722,14 @@ function _record_posterior!(
     signed::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
+    if !isnothing(pd)
+        (0.0 <= Float64(pd) <= 1.0) ||
+            throw(ArgumentError("`pd` must be a proportion in [0, 1], got $(pd) (key '$key')"))
+    end
+    if !isnothing(rope)
+        (0.0 <= Float64(rope) <= 1.0) ||
+            throw(ArgumentError("`rope` must be a proportion in [0, 1], got $(rope) (key '$key')"))
+    end
     raw = _raw(; median, mean, pd, rope, rhat, ess)
     if !isnothing(hdi)
         length(hdi) == 2 || throw(ArgumentError("`hdi` must have 2 elements (low, high) (key '$key')"))
@@ -975,8 +983,10 @@ const _DESC_COL_CANDIDATES = (
     :n => (:n, :N),
 )
 
-function _is_effects_empairs_table(avail::Set{Symbol})::Bool
-    return (:t in avail) && (Symbol("Pr(>|t|)") in avail) && (:err in avail || :SE in avail || :se in avail)
+function _is_contrast_table(avail::Set{Symbol})::Bool
+    has_stat_p = ((:t in avail) && (Symbol("Pr(>|t|)") in avail)) ||
+                 ((:z in avail) && (Symbol("Pr(>|z|)") in avail))
+    return has_stat_p && (:err in avail || :SE in avail || :se in avail)
 end
 
 function _report_table_contrasts!(
@@ -994,7 +1004,11 @@ function _report_table_contrasts!(
     kcols = key_cols isa Symbol ? Symbol[key_cols] : collect(Symbol, key_cols)
     rt = Tables.rowtable(tbl)
     avail = Set{Symbol}(propertynames(first(rt)))
-    stat_reserved = Set{Symbol}([:err, :SE, :se, :dof, :df, :t, :z, Symbol("Pr(>|t|)"), :p, :p_adj, :lower, :upper, :Lower, :Upper])
+    stat_reserved = Set{Symbol}([
+        :err, :SE, :se, :dof, :df, :t, :z,
+        Symbol("Pr(>|t|)"), Symbol("Pr(>|z|)"), :p, :p_adj,
+        :lower, :upper, :Lower, :Upper,
+    ])
 
     est_col = if !isnothing(col_map) && haskey(col_map, :diff)
         Symbol(col_map[:diff])
@@ -1005,7 +1019,16 @@ function _report_table_contrasts!(
         length(cands) == 1 ? cands[1] : throw(ArgumentError("Cannot infer estimate column in contrast table; pass `col_map = Dict(:diff => :col)`"))
     end
     se_col = :err in avail ? :err : (:SE in avail ? :SE : :se)
-    p_col = Symbol("Pr(>|t|)") in avail ? Symbol("Pr(>|t|)") : (:p_adj in avail ? :p_adj : :p)
+    stat_col = (:t in avail && Symbol("Pr(>|t|)") in avail) ? :t : :z
+    p_col = if stat_col === :t && Symbol("Pr(>|t|)") in avail
+        Symbol("Pr(>|t|)")
+    elseif Symbol("Pr(>|z|)") in avail
+        Symbol("Pr(>|z|)")
+    elseif :p_adj in avail
+        :p_adj
+    else
+        :p
+    end
     df_col = :dof in avail ? :dof : (:df in avail ? :df : nothing)
     lo_col = :lower in avail ? :lower : (:Lower in avail ? :Lower : nothing)
     hi_col = :upper in avail ? :upper : (:Upper in avail ? :Upper : nothing)
@@ -1020,21 +1043,25 @@ function _report_table_contrasts!(
 
         est = Float64(getproperty(r, est_col))
         se = Float64(getproperty(r, se_col))
-        t_v = Float64(getproperty(r, :t))
+        stat_v = Float64(getproperty(r, stat_col))
         p_v = Float64(getproperty(r, p_col))
-        df_v = isnothing(df_col) ? Inf : Float64(getproperty(r, df_col))
-        ci = (!isnothing(lo_col) && !isnothing(hi_col)) ? (Float64(getproperty(r, lo_col)), Float64(getproperty(r, hi_col))) : nothing
+        df_raw = isnothing(df_col) ? nothing : getproperty(r, df_col)
+        df_v = (isnothing(df_raw) || ismissing(df_raw)) ? Inf : Float64(df_raw)
+        lo_raw = isnothing(lo_col) ? nothing : getproperty(r, lo_col)
+        hi_raw = isnothing(hi_col) ? nothing : getproperty(r, hi_col)
+        ci = (!isnothing(lo_raw) && !ismissing(lo_raw) && !isnothing(hi_raw) && !ismissing(hi_raw)) ?
+             (Float64(lo_raw), Float64(hi_raw)) : nothing
 
-        if isfinite(df_v)
-            _record_ttest!(store, full_k; t = t_v, df = df_v, p = p_v, diff = est, se = se, ci = ci, unit = unit, signed = signed, digits = digits)
+        if stat_col === :t && isfinite(df_v)
+            _record_ttest!(store, full_k; t = stat_v, df = df_v, p = p_v, diff = est, se = se, ci = ci, unit = unit, signed = signed, digits = digits)
         else
-            _record_regression!(store, full_k; b = est, se = se, z = t_v, p = p_v, ci = ci, unit = unit, signed = signed, digits = digits)
+            _record_regression!(store, full_k; b = est, se = se, z = stat_v, p = p_v, ci = ci, unit = unit, signed = signed, digits = digits)
         end
     end
 
     if table !== false
         tname = table === true ? (isempty(key) ? "contrasts" : String(key)) : String(table)
-        _put_table!(store, ReportTable(tname, tbl; p_cols = Set{Symbol}([p_col]), table_kwargs...))
+        _put_table!(store, ReportTable(tname, tbl; p_cols = Set{Symbol}([p_col]), style = store.style, table_kwargs...))
     end
     return tbl
 end
@@ -1062,7 +1089,7 @@ function _report_table_descriptives!(
         kc in avail || throw(ArgumentError("Key column :$kc not found in table (available: $(collect(avail)))"))
     end
 
-    if _is_effects_empairs_table(avail) && (isnothing(col_map) || !haskey(col_map, :mean))
+    if _is_contrast_table(avail) && (isnothing(col_map) || !haskey(col_map, :mean))
         return _report_table_contrasts!(store, key, tbl; key_cols, col_map, unit, signed, digits, table, table_kwargs)
     end
 
@@ -1115,9 +1142,54 @@ function _report_table_descriptives!(
     if table !== false
         tname = table === true ? (isempty(key) ? "descriptives" : String(key)) : String(table)
         t_dig = isnothing(digits) ? style_config(store.style).desc_digits : Int(digits)
-        _put_table!(store, ReportTable(tname, tbl; digits = t_dig, table_kwargs...))
+        _put_table!(store, ReportTable(tname, tbl; digits = t_dig, style = store.style, table_kwargs...))
     end
     return tbl
+end
+
+function _record_lrt!(
+    store::ReportStore,
+    key::AbstractString,
+    lrt;
+    n_models::Int,
+    comparison::Union{Integer,Nothing} = nothing,
+    names::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+    table::Union{Bool,AbstractString} = false,
+    table_kwargs::NamedTuple = (;),
+    default_table_name::AbstractString = "lrt",
+)
+    n_models >= 2 || throw(ArgumentError("Likelihood-ratio test requires at least 2 models"))
+    n_cmp = n_models - 1
+    function _rec_step(k::AbstractString, idx::Int)
+        chi = 2.0 * abs(Float64(lrt.loglikelihood[idx + 1]) - Float64(lrt.loglikelihood[idx]))
+        ddf = abs(Int(lrt.dof[idx + 1]) - Int(lrt.dof[idx]))
+        _record_chisq!(store, k; chisq = chi, df = ddf, p = Float64(lrt.pval[idx + 1]), n = Int(lrt.nobs))
+    end
+    if !isnothing(comparison)
+        idx = Int(comparison)
+        (1 <= idx <= n_cmp) || throw(BoundsError(1:n_cmp, idx))
+        _rec_step(key, idx)
+    elseif n_cmp == 1
+        _rec_step(key, 1)
+    else
+        step_names = if isnothing(names)
+            String["m$(idx + 1)_vs_m$(idx)" for idx in 1:n_cmp]
+        else
+            length(names) == n_cmp ||
+                throw(ArgumentError("`names` length ($(length(names))) must match number of comparisons ($n_cmp)"))
+            String[_slugify(s) for s in names]
+        end
+        pre = isempty(key) ? "" : key * "."
+        for idx in 1:n_cmp
+            _rec_step(pre * step_names[idx], idx)
+        end
+    end
+    if table !== false
+        tname = table === true ? (isempty(key) ? String(default_table_name) : String(key)) : String(table)
+        tbl = ReportTable(tname, lrt; style = store.style, table_kwargs...)
+        _put_table!(store, tbl)
+    end
+    return lrt
 end
 
 function report!(store::ReportStore, key::AbstractString, x; kwargs...)
@@ -1125,7 +1197,7 @@ function report!(store::ReportStore, key::AbstractString, x; kwargs...)
         if haskey(kwargs, :key_cols) && !isnothing(kwargs[:key_cols])
             return _report_table_descriptives!(store, key, x; kwargs...)
         end
-        _put_table!(store, ReportTable(key, x; kwargs...))
+        _put_table!(store, ReportTable(key, x; style = store.style, kwargs...))
         return x
     end
     throw(ArgumentError(
