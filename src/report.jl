@@ -702,9 +702,51 @@ function _record_stat!(
     return _put_entry!(store, key, ReportEntry(:stat, raw; meta = _meta(; unit = String(unit), signed, digits)))
 end
 
+function _record_posterior!(
+    store::ReportStore,
+    key::AbstractString;
+    median::Union{Real,Nothing} = nothing,
+    mean::Union{Real,Nothing} = nothing,
+    hdi::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    cri::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    pd::Union{Real,Nothing} = nothing,
+    rope::Union{Real,Nothing} = nothing,
+    rhat::Union{Real,Nothing} = nothing,
+    ess::Union{Real,Nothing} = nothing,
+    interval_level::Union{Real,Nothing} = nothing,
+    show_pd::Bool = true,
+    show_rope::Bool = false,
+    show_rhat::Bool = false,
+    show_ess::Bool = false,
+    unit::AbstractString = "",
+    signed::Bool = false,
+    digits::Union{Integer,Nothing} = nothing,
+)
+    raw = _raw(; median, mean, pd, rope, rhat, ess)
+    if !isnothing(hdi)
+        length(hdi) == 2 || throw(ArgumentError("`hdi` must have 2 elements (low, high) (key '$key')"))
+        raw["hdi_low"] = Float64(hdi[1])
+        raw["hdi_high"] = Float64(hdi[2])
+    end
+    if !isnothing(cri)
+        length(cri) == 2 || throw(ArgumentError("`cri` must have 2 elements (low, high) (key '$key')"))
+        raw["cri_low"] = Float64(cri[1])
+        raw["cri_high"] = Float64(cri[2])
+    end
+    meta = _meta(;
+        unit = String(unit), signed, digits,
+        interval_level = isnothing(interval_level) ? nothing : Float64(interval_level),
+        show_pd = show_pd ? nothing : false,
+        show_rope = show_rope ? true : nothing,
+        show_rhat = show_rhat ? true : nothing,
+        show_ess = show_ess ? true : nothing,
+    )
+    return _put_entry!(store, key, ReportEntry(:posterior, raw; meta = meta))
+end
+
 # ── Keyword & NamedTuple inference ──────────────────────────────────────────────────────
 
-const _STAT_KWARG_KEYS = Set{Symbol}([:F, :Fc, :b, :t, :r, :rho, :tau, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :mauchly_w, :stat, :p])
+const _STAT_KWARG_KEYS = Set{Symbol}([:F, :Fc, :b, :t, :r, :rho, :tau, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :mauchly_w, :hdi, :cri, :pd, :rope, :stat, :p])
 const _STAT_META_KWARGS = Set{Symbol}([:p, :df, :ci, :es, :es_name, :extra, :unit, :signed, :digits])
 const _ES_SYMBOLS = Set{Symbol}([:etap2, :etag2, :eta2, :omega2, :epsilon2, :dz, :d, :g])
 
@@ -763,6 +805,7 @@ function _report_kwargs!(store::ReportStore, key::AbstractString, kwargs)
     :b in ks                    && return _record_regression!(store, key; kwargs...)
     :t in ks                    && return _record_ttest!(store, key; kwargs...)
     (:r in ks || :rho in ks || :tau in ks) && return _record_correlation!(store, key; kwargs...)
+    (:hdi in ks || :cri in ks || :pd in ks || :rope in ks) && return _record_posterior!(store, key; kwargs...)
     (:mean in ks || :median in ks) && return _record_descriptives!(store, key; kwargs...)
     :count in ks                && return _record_proportion!(store, key; kwargs...)
     (:range in ks || :low in ks) && return _record_range!(store, key; kwargs...)
@@ -825,6 +868,17 @@ function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedT
             r = _field(nt, :r), rho = _field(nt, :rho), tau = _field(nt, :tau), p = nt.p,
             n = _field(nt, :n), df = _field(nt, :df),
             ci = (isnothing(lo) || isnothing(hi)) ? nothing : (lo, hi),
+            kwargs...,
+        )
+    elseif hasproperty(nt, :hdi) || hasproperty(nt, :cri) || hasproperty(nt, :hdi_low) || hasproperty(nt, :cri_low) || hasproperty(nt, :pd)
+        hlo, hhi = _field(nt, :hdi_low), _field(nt, :hdi_high)
+        clo, chi = _field(nt, :cri_low), _field(nt, :cri_high)
+        _record_posterior!(
+            store, key;
+            median = _field(nt, :median), mean = _field(nt, :mean),
+            hdi = isnothing(_field(nt, :hdi)) ? ((isnothing(hlo) || isnothing(hhi)) ? nothing : (hlo, hhi)) : nt.hdi,
+            cri = isnothing(_field(nt, :cri)) ? ((isnothing(clo) || isnothing(chi)) ? nothing : (clo, chi)) : nt.cri,
+            pd = _field(nt, :pd), rope = _field(nt, :rope), rhat = _field(nt, :rhat), ess = _field(nt, :ess),
             kwargs...,
         )
     elseif hasproperty(nt, :mean) || hasproperty(nt, :median)
@@ -909,7 +963,7 @@ end
 const _DESC_COL_CANDIDATES = (
     :mean => (:mean, :M, :Mean),
     :sd => (:sd, :SD),
-    :sem => (:sem, :SEM, :se, :SE),
+    :sem => (:sem, :SEM, :se, :SE, :err),
     :median => (:median, :Mdn, :Median),
     :iqr => (:iqr, :IQR),
     :q1 => (:q1, :Q1, :q25),
@@ -920,6 +974,70 @@ const _DESC_COL_CANDIDATES = (
     :ci_high => (:ci_high, :Upper, :upper),
     :n => (:n, :N),
 )
+
+function _is_effects_empairs_table(avail::Set{Symbol})::Bool
+    return (:t in avail) && (Symbol("Pr(>|t|)") in avail) && (:err in avail || :SE in avail || :se in avail)
+end
+
+function _report_table_contrasts!(
+    store::ReportStore,
+    key::AbstractString,
+    tbl;
+    key_cols::Union{Symbol,AbstractVector{Symbol}},
+    col_map::Union{AbstractDict,Nothing} = nothing,
+    unit::AbstractString = "",
+    signed::Bool = false,
+    digits::Union{Integer,Nothing} = nothing,
+    table::Union{Bool,AbstractString} = false,
+    table_kwargs::NamedTuple = (;),
+)
+    kcols = key_cols isa Symbol ? Symbol[key_cols] : collect(Symbol, key_cols)
+    rt = Tables.rowtable(tbl)
+    avail = Set{Symbol}(propertynames(first(rt)))
+    stat_reserved = Set{Symbol}([:err, :SE, :se, :dof, :df, :t, :z, Symbol("Pr(>|t|)"), :p, :p_adj, :lower, :upper, :Lower, :Upper])
+
+    est_col = if !isnothing(col_map) && haskey(col_map, :diff)
+        Symbol(col_map[:diff])
+    elseif !isnothing(col_map) && haskey(col_map, :estimate)
+        Symbol(col_map[:estimate])
+    else
+        cands = [c for c in propertynames(first(rt)) if !(c in kcols) && !(c in stat_reserved)]
+        length(cands) == 1 ? cands[1] : throw(ArgumentError("Cannot infer estimate column in contrast table; pass `col_map = Dict(:diff => :col)`"))
+    end
+    se_col = :err in avail ? :err : (:SE in avail ? :SE : :se)
+    p_col = Symbol("Pr(>|t|)") in avail ? Symbol("Pr(>|t|)") : (:p_adj in avail ? :p_adj : :p)
+    df_col = :dof in avail ? :dof : (:df in avail ? :df : nothing)
+    lo_col = :lower in avail ? :lower : (:Lower in avail ? :Lower : nothing)
+    hi_col = :upper in avail ? :upper : (:Upper in avail ? :Upper : nothing)
+
+    seen = Dict{String,Int}()
+    for r in rt
+        base_suf = join([_slugify(replace(string(getproperty(r, kc)), " > " => "_vs_")) for kc in kcols], "_")
+        cnt = get(seen, base_suf, 0) + 1
+        seen[base_suf] = cnt
+        suf = cnt == 1 ? base_suf : "$(base_suf)_$(cnt)"
+        full_k = isempty(key) ? suf : "$(key).$(suf)"
+
+        est = Float64(getproperty(r, est_col))
+        se = Float64(getproperty(r, se_col))
+        t_v = Float64(getproperty(r, :t))
+        p_v = Float64(getproperty(r, p_col))
+        df_v = isnothing(df_col) ? Inf : Float64(getproperty(r, df_col))
+        ci = (!isnothing(lo_col) && !isnothing(hi_col)) ? (Float64(getproperty(r, lo_col)), Float64(getproperty(r, hi_col))) : nothing
+
+        if isfinite(df_v)
+            _record_ttest!(store, full_k; t = t_v, df = df_v, p = p_v, diff = est, se = se, ci = ci, unit = unit, signed = signed, digits = digits)
+        else
+            _record_regression!(store, full_k; b = est, se = se, z = t_v, p = p_v, ci = ci, unit = unit, signed = signed, digits = digits)
+        end
+    end
+
+    if table !== false
+        tname = table === true ? (isempty(key) ? "contrasts" : String(key)) : String(table)
+        _put_table!(store, ReportTable(tname, tbl; p_cols = Set{Symbol}([p_col]), table_kwargs...))
+    end
+    return tbl
+end
 
 function _report_table_descriptives!(
     store::ReportStore,
@@ -944,6 +1062,10 @@ function _report_table_descriptives!(
         kc in avail || throw(ArgumentError("Key column :$kc not found in table (available: $(collect(avail)))"))
     end
 
+    if _is_effects_empairs_table(avail) && (isnothing(col_map) || !haskey(col_map, :mean))
+        return _report_table_contrasts!(store, key, tbl; key_cols, col_map, unit, signed, digits, table, table_kwargs)
+    end
+
     resolved_cols = Dict{Symbol,Symbol}()
     for (field, cands) in _DESC_COL_CANDIDATES
         if !isnothing(col_map) && haskey(col_map, field)
@@ -958,6 +1080,12 @@ function _report_table_descriptives!(
                 end
             end
         end
+    end
+    # Auto-detect single response column in Effects.emmeans tables (has :err + one extra numeric column)
+    if !haskey(resolved_cols, :mean) && !haskey(resolved_cols, :median) && (:err in avail)
+        em_reserved = Set{Symbol}([:err, :dof, :lower, :upper, :Lower, :Upper])
+        rem = [c for c in propertynames(first(rt)) if !(c in kcols) && !(c in em_reserved)]
+        length(rem) == 1 && (resolved_cols[:mean] = rem[1])
     end
     (haskey(resolved_cols, :mean) || haskey(resolved_cols, :median)) ||
         throw(ArgumentError("Batch descriptives table requires a mean (`:mean`/`:M`/`:Mean`) or median (`:median`/`:Mdn`) column, or pass `col_map`"))
@@ -1001,7 +1129,7 @@ function report!(store::ReportStore, key::AbstractString, x; kwargs...)
         return x
     end
     throw(ArgumentError(
-        "No report! method for $(typeof(x)). If it is from a supported package (AnovaFun, MixedModels, GLM, HypothesisTests), " *
+        "No report! method for $(typeof(x)). If it is from a supported package (AnovaFun, MixedModels, GLM, HypothesisTests, StatsBase), " *
         "ensure that package is loaded; otherwise pass keyword arguments (e.g. `report!(key; F=..., df=..., p=...)`) " *
         "or define `ReportFun.report!(store::ReportStore, key::AbstractString, x::$(typeof(x)); kwargs...)`.",
     ))

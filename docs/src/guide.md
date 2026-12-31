@@ -73,6 +73,8 @@ Other entry types add their own sub-keys, for example:
 - proportions: `.count`, `.total`, `.pct`, `.ratio`
 - ranges: `.low`, `.high`, `.span`
 - Mauchly's sphericity test: `.W`, `.stat_str`, `.p`, `.p_str`, `.stars`
+- Bayesian posteriors: `.mdn` / `.m` / `.est`, `.hdi` / `.hdi_str`, `.cri` / `.cri_str`, `.pd` / `.pd_str`, `.rope` / `.rope_str`, `.rhat` / `.rhat_str`, `.ess` / `.ess_str`
+- z-tests: `.z`, `.stat_str`, `.diff`, `.se`, `.ci`, `.ci_str`, `.p`, `.p_str`, `.stars`
 
 Call `report()` in the REPL, or open `stats.rendered.json`, to see every key with its rendered text.
 `report("aov.cond.p_str"; target = :latex)` previews a single key.
@@ -92,8 +94,9 @@ Call `report()` in the REPL, or open `stats.rendered.json`, to see every key wit
 | `count`, `total` | proportion |
 | `range = (lo, hi)` or `low`, `high` | range |
 | `bf01` or `bf10` | Bayes factor (scientific notation or clamping for extreme values) |
+| `median` / `mean`, `hdi` / `cri`, optional `pd`, `rope`, `rhat`, `ess`, `interval_level` | Bayesian posterior summary (`show_pd = true`, `show_rope` / `show_rhat` / `show_ess`) |
 | `chisq`, `df`, `p`, optional `n`, `V` / `phi` / `w` | chi-squared test (with optional Cramér's $V$, $\phi$, or Cohen's $w$) |
-| any registered symbol, e.g. `H`, `W`, `U`, `ICC` | generic statistic |
+| any registered symbol, e.g. `H`, `W`, `U`, `ICC`, `D`, `W_sw`, `JB`, `A2` | generic statistic |
 
 Common options are `unit = "μV"`, `signed = true` (always show `+`/`−`), and `digits = 1`.
 Descriptives also accept `scale = 100`, for example to report proportions as percentages.
@@ -153,11 +156,14 @@ Every `p`-bearing entry exposes `.stars` (`***`, `**`, `*`, or `sig_ns`, configu
 and `format_p(p; stars = :only)` returns plain stars. Store-free helpers `ReportFun.format_num`,
 `ReportFun.format_ci`, and `ReportFun.format_stat` format one-off values without touching a store.
 
-### Batch descriptives from a summary table
+### Batch descriptives and `Effects.jl` tables
 
 Pass `key_cols` when piping a grouped summary `DataFrame` into `report!` to record every row as a
-keyed `:descriptive` entry (auto-recognizing `:mean`/`:M`, `:sd`/`:SD`, `:sem`/`:SE`, `:median`/`:Mdn`,
-`:iqr`, `:q1`/`:q3`, `:min`, `:max`, `:Lower`/`:Upper`, `:n`/`:N`, or custom `col_map`):
+keyed `:descriptive` entry (auto-recognizing `:mean`/`:M`, `:sd`/`:SD`, `:sem`/`:SE`/`:err`,
+`:median`/`:Mdn`, `:iqr`, `:q1`/`:q3`, `:min`, `:max`, `:Lower`/`:Upper`/`:lower`/`:upper`,
+`:n`/`:N`, or custom `col_map`). `Effects.emmeans` and `Effects.empairs` `DataFrame`s are detected
+automatically (recording `:descriptive` entries for `emmeans` and `:ttest` / `:regression` contrast
+entries for `empairs`):
 
 ```julia
 cells |> report!("cells";
@@ -167,6 +173,31 @@ cells |> report!("cells";
 )
 # Records inline entries cells.congruent_incongruent (.m, .sd, .m_sd_cell, ...)
 # AND registers table:cell_means.
+```
+
+### Package extensions
+
+Extensions load automatically when the corresponding package is loaded:
+
+- **`AnovaFun.jl`**: `AnovaResult` (with `sphericity`, `epsilon_type`, `jackknife`, `table`), `EmmeansResult`, `PairwiseResult`, `paired_ttest`, `independent_ttest`.
+- **`MixedModels.jl`**: `MixedModel` fixed effects (with `include_fit = true` for `n_obs`, `aic`, `bic`, `loglik`, `deviance`, `n_groups.<factor>`, and `warn_singular = true` by default), `likelihoodratiotest(m1, m2, ...)` (`:chisq` entries + `ReportTable`), and `VarCorr(m)` (random-effects SDs/correlations + `ReportTable`).
+- **`GLM.jl` / `StatsModels.jl`**: `LinearModel` / `GeneralizedLinearModel` (with `include_fit = true` adding `n_obs`, `aic`, `bic`, `deviance`, `loglik`, and omnibus `f_test` for OLS), `ftest(m.model)` (`SingleFTestResult`), `ftest(m1.model, m2.model, ...)` (`FTestResult` + `ReportTable`), and `lrtest(g1, g2, ...)` (`LRTestResult` + `ReportTable`).
+- **`HypothesisTests.jl`**: one- and two-sample `TTest` and `ZTest`, `CorrelationTest`, `MannWhitneyUTest`, `SignedRankTest`, `KruskalWallisTest`, `PowerDivergenceTest` (`ChisqTest`), `BinomialTest`, `FisherExactTest`, `OneWayANOVATest`, `LeveneTest`, `BrownForsytheTest`, `FlignerKilleenTest`, `VarianceFTest`, `BartlettTest`, `ShapiroWilkTest`, `KSTest`, `SignTest`, `JarqueBeraTest`, and `OneSampleADTest`.
+- **`StatsBase.jl`**: `summarystats(x)` (`SummaryStats`) recorded as a `:descriptive` entry (`mean`, `sd`, `median`, `q1`, `q3`, `iqr`, `min`, `max`, valid `n`).
+
+### Bayesian posterior summaries
+
+Record posterior point estimates and intervals from any Bayesian workflow (e.g. Turing / MCMCChains /
+Stan) using keywords or a `NamedTuple`:
+
+```julia
+report!("post.cond";
+    median = 0.42, hdi = (0.18, 0.67), interval_level = 0.89,
+    pd = 0.996, rope = 0.012, rhat = 1.001, ess = 3420,
+    show_rope = true, unit = "ms",
+)
+# Mdn = 0.42 ms, 89% HDI [0.18, 0.67 ms], pd = 99.6%, ROPE = 1.2%
+# Sub-keys: .mdn, .hdi, .hdi_str, .pd, .pd_str, .rope, .rhat_str, .ess_str
 ```
 
 ## Tables
@@ -198,9 +229,12 @@ ReportTable(["RT (ms)" => em_rt, "Error (%)" => em_er]; digits = [0, 1], format 
 # Pairwise comparisons (auto-grouped by Context)
 ReportTable(pw; digits = 1, unit = "ms") |> report!("pw_tbl")
 
-# Regression (single model or side-by-side multi-model comparison)
+# Regression (single model, multi-model comparison, model comparison tests, random effects)
 ReportTable(lm_fit; include_stars = :column) |> report!("ols_tbl")
 ReportTable(["Model 1" => m1, "Model 2" => m2]; include_stars = :attach) |> report!("models_cmp")
+ReportTable(MixedModels.likelihoodratiotest(m1, m2); model_names = ["Null", "Full"]) |> report!("lrt_tbl")
+ReportTable(VarCorr(m2); caption = "Random-Effects Variance Components") |> report!("vc_tbl")
+ReportTable(GLM.ftest(m0.model, m1.model, m2.model)) |> report!("ftest_tbl")
 ```
 
 ### From a table

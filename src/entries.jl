@@ -312,6 +312,39 @@ function render_kind(::Val{:ttest}, e::ReportEntry, ctx::RenderContext)
     return out
 end
 
+# ── z-tests ─────────────────────────────────────────────────────────────────────────────
+
+function render_kind(::Val{:ztest}, e::ReportEntry, ctx::RenderContext)
+    raw, cfg = e.raw, ctx.cfg
+    out = OrderedDict{String,String}()
+    unit = _meta_str(e, "unit")
+    signed = _meta_bool(e, "signed")
+    d_dig = _meta_int(e, "digits", cfg.desc_digits)
+
+    z_s = fmt_num(ctx, _reqf(raw, "z"); digits = cfg.stat_digits)
+    stat_str = sym_eq(ctx, :z, z_s)
+    out["z"], out["stat_str"] = cell(ctx, z_s), stat_str
+    pp = _set_p!(out, ctx, _reqf(raw, "p"))
+    parts = String[stat_str, pp.clause]
+
+    dv = _optf(raw, "diff")
+    if !isnothing(dv)
+        d_s = fmt_num(ctx, dv; digits = d_dig, signed = signed)
+        out["diff"] = is_math_target(ctx) ? math_wrap(ctx, d_s * unit_math(ctx, unit)) : d_s * unit_text(ctx, unit)
+    end
+    se = _optf(raw, "se")
+    isnothing(se) || (out["se"] = cell(ctx, fmt_num(ctx, se; digits = d_dig)))
+    lo, hi = _optf(raw, "ci_low"), _optf(raw, "ci_high")
+    if !isnothing(lo) && !isnothing(hi)
+        out["ci"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit, prefix = false)
+        out["ci_str"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit)
+        _meta_bool(e, "show_ci") && push!(parts, out["ci_str"])
+    end
+
+    out[""] = join(parts, ", ")
+    return out
+end
+
 # ── Regression coefficients & contrasts ─────────────────────────────────────────────────
 
 function render_kind(::Val{:regression}, e::ReportEntry, ctx::RenderContext)
@@ -635,6 +668,126 @@ function render_kind(::Val{:chisq}, e::ReportEntry, ctx::RenderContext)
     return out
 end
 
+# ── Bayesian posterior summary ──────────────────────────────────────────────────────────
+
+function _fmt_bayes_interval(
+    ctx::RenderContext,
+    lo::Real,
+    hi::Real,
+    lbl::AbstractString,
+    level::Real;
+    digits::Integer,
+    signed::Bool = false,
+    unit::AbstractString = "",
+    prefix::Bool = true,
+)::String
+    cfg = ctx.cfg
+    lo_s = fmt_num(ctx, lo; digits = digits, signed = signed)
+    hi_s = fmt_num(ctx, hi; digits = digits, signed = signed)
+    bL, bR = cfg.ci_brackets
+    pos = cfg.ci_unit_position
+    bracket = if is_math_target(ctx)
+        um = unit_math(ctx, unit)
+        sep = _ci_sep_math(ctx)
+        pos === :outside ? "\$$(bL)$(lo_s)$(sep)$(hi_s)$(bR)$(um)\$" :
+        pos === :both    ? "\$$(bL)$(lo_s)$(um)$(sep)$(hi_s)$(um)$(bR)\$" :
+                           "\$$(bL)$(lo_s)$(sep)$(hi_s)$(um)$(bR)\$"
+    else
+        ut = unit_text(ctx, unit)
+        pos === :outside ? "$(bL)$(lo_s)$(cfg.ci_sep)$(hi_s)$(bR)$(ut)" :
+        pos === :both    ? "$(bL)$(lo_s)$(ut)$(cfg.ci_sep)$(hi_s)$(ut)$(bR)" :
+                           "$(bL)$(lo_s)$(cfg.ci_sep)$(hi_s)$(ut)$(bR)"
+    end
+    prefix || return bracket
+    pct = round(Int, 100 * Float64(level))
+    pct_tok = ctx.target === :latex ? "$(pct)\\%" : "$(pct)%"
+    return "$(pct_tok) $(lbl) " * bracket
+end
+
+function render_kind(::Val{:posterior}, e::ReportEntry, ctx::RenderContext)
+    raw, cfg = e.raw, ctx.cfg
+    out = OrderedDict{String,String}()
+    unit = _meta_str(e, "unit")
+    signed = _meta_bool(e, "signed")
+    dig = _meta_int(e, "digits", cfg.stat_digits)
+    parts = String[]
+
+    mdn = _optf(raw, "median")
+    mn = _optf(raw, "mean")
+    if !isnothing(mdn)
+        ms = fmt_num(ctx, mdn; digits = dig, signed = signed)
+        out["mdn"] = _fmt_val_unit(ctx, ms, unit)
+        out["mdn_str"] = sym_eq(ctx, :Mdn, ms; unit = unit)
+    end
+    if !isnothing(mn)
+        ms = fmt_num(ctx, mn; digits = dig, signed = signed)
+        out["m"] = _fmt_val_unit(ctx, ms, unit)
+        out["m_str"] = sym_eq(ctx, :M, ms; unit = unit)
+    end
+    if haskey(out, "mdn_str")
+        out["est"] = out["mdn"]
+        out["est_str"] = out["mdn_str"]
+        push!(parts, out["mdn_str"])
+    elseif haskey(out, "m_str")
+        out["est"] = out["m"]
+        out["est_str"] = out["m_str"]
+        push!(parts, out["m_str"])
+    end
+
+    lvl = Float64(something(_opt(e.meta, "interval_level"), cfg.ci_level))
+    hlo, hhi = _optf(raw, "hdi_low"), _optf(raw, "hdi_high")
+    if !isnothing(hlo) && !isnothing(hhi)
+        out["hdi"] = _fmt_bayes_interval(ctx, hlo, hhi, "HDI", lvl; digits = dig, signed = signed, unit = unit, prefix = false)
+        out["hdi_str"] = _fmt_bayes_interval(ctx, hlo, hhi, "HDI", lvl; digits = dig, signed = signed, unit = unit, prefix = true)
+        push!(parts, out["hdi_str"])
+    end
+    clo, chi = _optf(raw, "cri_low"), _optf(raw, "cri_high")
+    if !isnothing(clo) && !isnothing(chi)
+        out["cri"] = _fmt_bayes_interval(ctx, clo, chi, "CrI", lvl; digits = dig, signed = signed, unit = unit, prefix = false)
+        out["cri_str"] = _fmt_bayes_interval(ctx, clo, chi, "CrI", lvl; digits = dig, signed = signed, unit = unit, prefix = true)
+        !haskey(out, "hdi_str") && push!(parts, out["cri_str"])
+    end
+
+    pct_sym = ctx.target === :latex ? "\\%" : "%"
+    pd_v = _optf(raw, "pd")
+    if !isnothing(pd_v)
+        pd_pct = pd_v <= 1.0 ? 100.0 * pd_v : pd_v
+        pd_s = fmt_num(ctx, pd_pct; digits = 1, thousands = false)
+        out["pd"] = "$(pd_s)$(pct_sym)"
+        out["pd_str"] = sym_eq(ctx, :pd, pd_s; unit = "%")
+        _meta_bool(e, "show_pd", true) && push!(parts, out["pd_str"])
+    end
+
+    rope_v = _optf(raw, "rope")
+    if !isnothing(rope_v)
+        rp_pct = rope_v <= 1.0 ? 100.0 * rope_v : rope_v
+        rp_s = fmt_num(ctx, rp_pct; digits = 1, thousands = false)
+        out["rope"] = "$(rp_s)$(pct_sym)"
+        out["rope_str"] = sym_eq(ctx, :ROPE, rp_s; unit = "%")
+        _meta_bool(e, "show_rope", false) && push!(parts, out["rope_str"])
+    end
+
+    rhat_v = _optf(raw, "rhat")
+    if !isnothing(rhat_v)
+        rh_s = fmt_num(ctx, rhat_v; digits = 3)
+        out["rhat"] = cell(ctx, rh_s)
+        out["rhat_str"] = sym_eq(ctx, :Rhat, rh_s)
+        _meta_bool(e, "show_rhat", false) && push!(parts, out["rhat_str"])
+    end
+
+    ess_v = _optf(raw, "ess")
+    if !isnothing(ess_v)
+        es_s = fmt_int(ctx, ess_v)
+        out["ess"] = es_s
+        out["ess_str"] = sym_eq(ctx, :ESS, es_s)
+        _meta_bool(e, "show_ess", false) && push!(parts, out["ess_str"])
+    end
+
+    isempty(parts) && throw(ArgumentError("Posterior entry requires at least one of median, mean, hdi, cri, pd, rope, rhat, or ess"))
+    out[""] = join(parts, ", ")
+    return out
+end
+
 # ── Generic statistic (any symbol: H, U, W, ICC, AUC, d′, …) ───────────────────────────
 
 function render_kind(::Val{:stat}, e::ReportEntry, ctx::RenderContext)
@@ -656,6 +809,7 @@ function render_kind(::Val{:stat}, e::ReportEntry, ctx::RenderContext)
     end
     stat_str = sym_eq(ctx, sym, v_s; unit = unit, lhs = lhs)
     out["val"] = out[string(sym)] = cell(ctx, v_s)
+    sym === :W_sw && (out["W"] = out["val"])
     out["stat_str"] = stat_str
     parts = String[stat_str]
 

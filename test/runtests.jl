@@ -10,6 +10,7 @@ using GLM
 using StatsModels
 using MixedModels
 using HypothesisTests
+import StatsBase
 
 const HAS_PDFLATEX = !isnothing(Sys.which("pdflatex"))
 const HAS_QUARTO = !isnothing(Sys.which("quarto"))
@@ -1563,5 +1564,264 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             end
         end
         ReportFun.reset_session!()
+    end
+
+    @testset "Extensions expansion, StatsBase, Effects & Bayesian posteriors (4.1–4.2)" begin
+        rng = MersenneTwister(2026)
+        st = ReportFun.ReportStore()
+
+        # ── 4.1 MixedModels: include_fit, warn_singular, LikelihoodRatioTest, VarCorr ──
+        df_mm = DataFrame(
+            g = repeat(1:12, 8),
+            x1 = randn(rng, 96),
+            x2 = randn(rng, 96),
+        )
+        g_eff = randn(rng, 12)
+        df_mm.y = 1.0 .+ 0.9 .* df_mm.x1 .+ 0.5 .* df_mm.x2 .+ [0.6 * g_eff[g] for g in df_mm.g] .+ 0.4 .* randn(rng, 96)
+        df_mm.b = df_mm.y .> 1.0
+
+        mm0 = fit(MixedModel, @formula(y ~ 1 + (1 | g)), df_mm; progress = false)
+        mm1 = fit(MixedModel, @formula(y ~ 1 + x1 + (1 | g)), df_mm; progress = false)
+        mm2 = fit(MixedModel, @formula(y ~ 1 + x1 + x2 + (1 | g)), df_mm; progress = false)
+
+        # include_fit records n_obs, aic, bic, loglik, deviance, n_groups.<factor>
+        mm1 |> report!(st, "mm1"; include_fit = true, warn_singular = false)
+        @test report(st, "mm1.n_obs") == "96"
+        @test report(st, "mm1.n_groups.g") == "12"
+        @test haskey(st, "mm1.aic") && haskey(st, "mm1.bic") && haskey(st, "mm1.loglik") && haskey(st, "mm1.deviance")
+
+        # warn_singular = true (default) warns on a singular fit; warn_singular = false suppresses
+        df_sing = DataFrame(g = repeat(1:6, 4), x1 = randn(rng, 24), x2 = randn(rng, 24))
+        df_sing.y = 1.0 .+ 0.5 .* df_sing.x1 .+ 0.01 .* randn(rng, 24)
+        mm_sing = fit(MixedModel, @formula(y ~ 1 + x1 + x2 + (1 + x1 + x2 | g)), df_sing; progress = false)
+        @test MixedModels.issingular(mm_sing)
+        @test_logs (:warn, r"singular") report!(st, "mm_sing", mm_sing)
+        @test_logs report!(st, "mm_sing_quiet", mm_sing; warn_singular = false)
+
+        # LikelihoodRatioTest (2 models & 3 models + ReportTable)
+        lrt2 = MixedModels.likelihoodratiotest(mm0, mm1) |> report!(st, "mm_lrt2"; table = true)
+        @test lrt2 isa MixedModels.LikelihoodRatioTest
+        @test startswith(report(st, "mm_lrt2"; target = :latex), "\$\\chi^{2}(1, N = 96)")
+        @test haskey(st.tables, "mm_lrt2")
+        lrt2_tex = render_table(st, "mm_lrt2"; target = :latex)
+        @test occursin("Model 1", lrt2_tex) && occursin("Model 2", lrt2_tex) && occursin("\\chi^{2}", lrt2_tex)
+
+        lrt3 = MixedModels.likelihoodratiotest(mm0, mm1, mm2) |>
+               report!(st, "mm_lrt3"; names = ["add_x1", "add_x2"])
+        @test haskey(st, "mm_lrt3.add_x1") && haskey(st, "mm_lrt3.add_x2")
+        report!(st, "mm_lrt3_step2", lrt3; comparison = 2)
+        @test report(st, "mm_lrt3_step2") == report(st, "mm_lrt3.add_x2")
+        tbl_lrt3 = ReportTable("lrt3_tbl", lrt3; model_names = :formulas, include_stars = :column)
+        lrt3_txt = render_table(tbl_lrt3; target = :text)
+        @test occursin("y ~ 1 + x1 + x2", lrt3_txt) && occursin("N = 96", lrt3_txt)
+
+        # VarCorr (correlated random slopes + 3-term spanner + zerocorr + ReportTable)
+        mm_slope = fit(MixedModel, @formula(y ~ 1 + x1 + (1 + x1 | g)), df_mm; progress = false)
+        vc_slope = VarCorr(mm_slope) |> report!(st, "vc_slope"; unit = "ms", table = true)
+        @test vc_slope isa MixedModels.VarCorr
+        @test haskey(st, "vc_slope.g.intercept") && haskey(st, "vc_slope.g.x1") && haskey(st, "vc_slope.residual")
+        @test occursin("SD = ", report(st, "vc_slope.g.intercept"; target = :text))
+        @test occursin("ms", report(st, "vc_slope.residual"; target = :text))
+        @test haskey(st, "vc_slope.g.corr_intercept_x1")
+        @test haskey(st.tables, "vc_slope")
+        vc_tex = render_table(st, "vc_slope"; target = :latex)
+        @test occursin("Variance", vc_tex) && occursin("Corr.", vc_tex) && occursin("Residual", vc_tex)
+
+        # 3 random-effect terms -> multi-column Corr. spanner
+        tbl_vc3 = ReportTable("vc3", VarCorr(mm_sing); group_map = Dict("g" => "Participant"))
+        @test length(tbl_vc3.spanners) == 1 && first(tbl_vc3.spanners[1]) == "Corr."
+        @test occursin("Participant", render_table(tbl_vc3; target = :text))
+
+        # zerocorr omits correlation column & correlation keys
+        mm_zc = fit(MixedModel, @formula(y ~ 1 + x1 + zerocorr(1 + x1 | g)), df_mm; progress = false)
+        VarCorr(mm_zc) |> report!(st, "vc_zc"; table = true)
+        @test !haskey(st, "vc_zc.g.corr_intercept_x1")
+        @test !occursin("Corr.", render_table(st, "vc_zc"; target = :text))
+
+        # ── 4.1 GLM & StatsModels: include_fit, SingleFTestResult, FTestResult, LRTestResult ──
+        ols0 = lm(@formula(y ~ 1), df_mm)
+        ols1 = lm(@formula(y ~ 1 + x1), df_mm) |> report!(st, "ols1"; include_fit = true)
+        ols2 = lm(@formula(y ~ 1 + x1 + x2), df_mm)
+        @test report(st, "ols1.n_obs") == "96"
+        @test haskey(st, "ols1.aic") && haskey(st, "ols1.bic") && haskey(st, "ols1.deviance") && haskey(st, "ols1.loglik")
+        @test startswith(report(st, "ols1.f_test"; target = :text), "F(1, 94) = ")
+
+        ft1 = GLM.ftest(ols1.model) |> report!(st, "ft_single")
+        @test ft1 isa GLM.SingleFTestResult
+        @test report(st, "ft_single") == report(st, "ols1.f_test")
+
+        ft3 = GLM.ftest(ols0.model, ols1.model, ols2.model) |>
+              report!(st, "ft_multi"; table = true, table_kwargs = (; model_names = ["Null", "M1", "M2"], include_stars = :attach))
+        @test ft3 isa GLM.FTestResult
+        @test startswith(report(st, "ft_multi.m2_vs_m1"; target = :text), "F(1, 94) = ")
+        @test startswith(report(st, "ft_multi.m3_vs_m2"; target = :text), "F(1, 93) = ")
+        report!(st, "ft_step2", ft3; comparison = 2)
+        @test report(st, "ft_step2") == report(st, "ft_multi.m3_vs_m2")
+        ft_tex = render_table(st, "ft_multi"; target = :latex)
+        @test occursin("Null", ft_tex) && occursin("\\Delta", ft_tex) && occursin("R^{2}", ft_tex)
+
+        glm0 = glm(@formula(b ~ 1), df_mm, Bernoulli(), LogitLink())
+        glm1 = glm(@formula(b ~ 1 + x1), df_mm, Bernoulli(), LogitLink()) |> report!(st, "glm1"; include_fit = true)
+        glm2 = glm(@formula(b ~ 1 + x1 + x2), df_mm, Bernoulli(), LogitLink())
+        @test report(st, "glm1.n_obs") == "96" && haskey(st, "glm1.deviance") && !haskey(st, "glm1.f_test")
+
+        glrt2 = StatsModels.lrtest(glm0, glm1) |> report!(st, "glm_lrt2"; table = true)
+        @test glrt2 isa StatsModels.LRTestResult
+        @test startswith(report(st, "glm_lrt2"; target = :latex), "\$\\chi^{2}(1, N = 96)")
+        @test haskey(st.tables, "glm_lrt2")
+        glrt3 = StatsModels.lrtest(glm0, glm1, glm2) |> report!(st, "glm_lrt3"; names = ["step1", "step2"])
+        @test haskey(st, "glm_lrt3.step1") && haskey(st, "glm_lrt3.step2")
+        @test occursin("Deviance", render_table(ReportTable(glrt3); target = :text))
+
+        # ── 4.1 HypothesisTests: 10 additional test families ──
+        g1, g2, g3 = randn(rng, 25), randn(rng, 25) .+ 0.8, 2.0 .* randn(rng, 25) .+ 1.5
+        FisherExactTest(10, 2, 3, 12) |> report!(st, "ht.fisher")
+        @test occursin("OR = ", report(st, "ht.fisher"; target = :text))
+        @test occursin("95% CI", report(st, "ht.fisher"; target = :text))
+        @test haskey(st, "ht.fisher.ci") && haskey(st, "ht.fisher.p")
+        # Zero cell -> Inf OR, half-infinite CI safely omitted
+        FisherExactTest(10, 0, 3, 12) |> report!(st, "ht.fisher_inf")
+        @test occursin("∞", report(st, "ht.fisher_inf"; target = :text))
+        @test !haskey(st, "ht.fisher_inf.ci")
+
+        OneWayANOVATest(g1, g2, g3) |> report!(st, "ht.owa")
+        @test startswith(report(st, "ht.owa"; target = :text), "F(2, 72) = ")
+        @test report(st, "ht.owa.n") == "75"
+        LeveneTest(g1, g2, g3) |> report!(st, "ht.lev")
+        @test startswith(report(st, "ht.lev"; target = :text), "F(2, 72) = ")
+        BrownForsytheTest(g1, g2) |> report!(st, "ht.bf")
+        @test startswith(report(st, "ht.bf"; target = :text), "F(1, 48) = ")
+        FlignerKilleenTest(g1, g2) |> report!(st, "ht.fk")
+        @test startswith(report(st, "ht.fk"; target = :latex), "\$\\chi^{2}(1, N = 50)")
+        VarianceFTest(g1, g3) |> report!(st, "ht.vf")
+        @test startswith(report(st, "ht.vf"; target = :text), "F(24, 24) = ")
+        BartlettTest(randn(rng, 15, 2), randn(rng, 18, 2)) |> report!(st, "ht.bart")
+        @test startswith(report(st, "ht.bart"; target = :latex), "\$\\chi^{2}(3, N = 33)")
+
+        ShapiroWilkTest(g1) |> report!(st, "ht.sw")
+        @test startswith(report(st, "ht.sw"; target = :latex), "\$W = .")
+        @test report(st, "ht.sw.W") == report(st, "ht.sw.W_sw")
+        ExactOneSampleKSTest(g1, HypothesisTests.Normal(0, 1)) |> report!(st, "ht.ks1")
+        ApproximateTwoSampleKSTest(g1, g2) |> report!(st, "ht.ks2")
+        @test startswith(report(st, "ht.ks1"; target = :latex), "\$D = .")
+        @test startswith(report(st, "ht.ks2"; target = :text), "D = .")
+
+        SignTest(g2, 0.0) |> report!(st, "ht.sign")
+        @test occursin("/25 (", report(st, "ht.sign"; target = :text)) && haskey(st, "ht.sign.p_str")
+
+        OneSampleZTest(g2, 0.0) |> report!(st, "ht.z1"; unit = "ms", show_ci = true)
+        EqualVarianceZTest(g1, g2) |> report!(st, "ht.z2")
+        UnequalVarianceZTest(g1, g3) |> report!(st, "ht.z3")
+        z1_txt = report(st, "ht.z1"; target = :text)
+        @test startswith(z1_txt, "z = ") && occursin("95% CI", z1_txt) && occursin("ms]", z1_txt)
+        @test !occursin("ms, p", z1_txt) # unit attaches to CI/diff, never to z!
+        @test haskey(st, "ht.z1.diff") && haskey(st, "ht.z1.se") && haskey(st, "ht.z2.ci") && haskey(st, "ht.z3.z")
+
+        JarqueBeraTest(g1) |> report!(st, "ht.jb")
+        @test startswith(report(st, "ht.jb"; target = :latex), "\$\\text{JB}(2) = ")
+        OneSampleADTest(g1, HypothesisTests.Normal(0, 1)) |> report!(st, "ht.ad")
+        @test startswith(report(st, "ht.ad"; target = :latex), "\$A^{2} = ")
+        @test startswith(report(st, "ht.ad"; target = :typst), "\$A^2 = ")
+        @test startswith(report(st, "ht.ad"; target = :html), "<i>A</i><sup>2</sup> = ")
+
+        # ── 4.2 StatsBase.SummaryStats ──
+        ss = StatsBase.summarystats([10.0, 12.0, 14.0, 16.0, 20.0, missing]) |>
+             report!(st, "sb.rt"; unit = "ms", digits = 1)
+        @test ss isa StatsBase.SummaryStats
+        @test report(st, "sb.rt.n") == "5"
+        @test report(st, "sb.rt.m"; target = :text) == "14.4 ms"
+        @test report(st, "sb.rt.mdn"; target = :text) == "14.0"
+        @test report(st, "sb.rt.q1") == "12.0" && report(st, "sb.rt.q3") == "16.0" && report(st, "sb.rt.iqr") == "4.0"
+        @test report(st, "sb.rt.range"; target = :text) == "10.0–20.0"
+        StatsBase.summarystats([10.0, 12.0, 14.0, 16.0, 20.0]) |>
+            report!(st, "sb.mdn"; display = :mdn_quartiles, unit = "ms", digits = 1)
+        @test occursin("Mdn = 14.0 ms, IQR = 12.0–16.0 ms", report(st, "sb.mdn"; target = :text))
+
+        # ── 4.2 Effects.jl DataFrame auto-detection (emmeans & empairs) ──
+        eff_em = DataFrame(
+            cond = ["Control", "Treatment"],
+            rt = [510.4, 482.1],
+            err = [11.2, 10.5],
+            lower = [488.4, 461.5],
+            upper = [532.4, 502.7],
+        )
+        eff_em |> report!(st, "eff.em"; key_cols = :cond, unit = "ms", digits = 1)
+        @test report(st, "eff.em.control.m"; target = :text) == "510.4 ms"
+        @test report(st, "eff.em.control.sem") == "11.2"
+        @test occursin("95% CI [488.4, 532.4 ms]", report(st, "eff.em.control.ci_str"; target = :text))
+
+        eff_pw_t = DataFrame(
+            cond = ["Control > Treatment"],
+            rt = [28.3],
+            err = [6.4],
+            dof = [29.0],
+            t = [4.42],
+            var"Pr(>|t|)" = [0.00012],
+            lower = [15.2],
+            upper = [41.4],
+        )
+        eff_pw_t |> report!(st, "eff.pw_t"; key_cols = :cond, unit = "ms", digits = 1, table = true)
+        @test startswith(report(st, "eff.pw_t.control_vs_treatment"; target = :text), "t(29) = 4.42, p < .001")
+        @test report(st, "eff.pw_t.control_vs_treatment.diff"; target = :text) == "28.3 ms"
+        @test haskey(st.tables, "eff.pw_t")
+
+        eff_pw_z = DataFrame(
+            cond = ["Control > Treatment"],
+            rt = [28.3],
+            err = [6.4],
+            dof = [Inf],
+            t = [4.42],
+            var"Pr(>|t|)" = [0.00001],
+            lower = [15.8],
+            upper = [40.8],
+        )
+        eff_pw_z |> report!(st, "eff.pw_z"; key_cols = :cond, unit = "ms", digits = 1)
+        @test occursin("z = 4.42", report(st, "eff.pw_z.control_vs_treatment"; target = :text))
+        @test report(st, "eff.pw_z.control_vs_treatment.b"; target = :text) == "28.3 ms"
+
+        # ── 4.2 Bayesian :posterior entry kind ──
+        report!(
+            st, "post.hdi";
+            median = 0.423, hdi = (0.181, 0.669), interval_level = 0.89,
+            pd = 0.996, rope = 0.012, rhat = 1.001, ess = 3420,
+            show_rope = true, unit = "ms", signed = true,
+        )
+        @test report(st, "post.hdi"; target = :text) == "Mdn = +0.42 ms, 89% HDI [+0.18, +0.67 ms], pd = 99.6%, ROPE = 1.2%"
+        @test occursin("\\mathit{Mdn} = +0.42\\,\\text{ms}", report(st, "post.hdi"; target = :latex))
+        @test occursin("89\\% HDI \$[+0.18, +0.67\\,\\text{ms}]\$", report(st, "post.hdi"; target = :latex))
+        @test occursin("\\mathit{pd} = 99.6\\%", report(st, "post.hdi"; target = :latex))
+        @test occursin("\\text{ROPE} = 1.2\\%", report(st, "post.hdi"; target = :latex))
+        @test report(st, "post.hdi.rhat_str"; target = :latex) == "\$\\hat{R} = 1.001\$"
+        @test report(st, "post.hdi.rhat_str"; target = :typst) == "\$hat(R) = 1.001\$"
+        @test report(st, "post.hdi.ess_str"; target = :text) == "ESS = 3,420"
+
+        # CrI + mean + show_pd = false + show_rhat + show_ess + NamedTuple pipe
+        (mean = -1.25, cri = (-2.10, -0.40), pd = 99.2, rhat = 1.000, ess = 4100) |>
+            report!(st, "post.cri"; show_pd = false, show_rhat = true, show_ess = true)
+        cri_txt = report(st, "post.cri"; target = :text)
+        @test occursin("M = −1.25, 95% CrI [−2.10, −0.40], Rhat = 1.000, ESS = 4,100", cri_txt)
+        @test !occursin("pd =", cri_txt)
+        @test report(st, "post.cri.pd"; target = :text) == "99.2%"
+
+        # Lossless JSON round-trip of all new entry kinds & table builders
+        mktempdir() do dir
+            jp = joinpath(dir, "s4.json")
+            st2 = ReportFun.ReportStore(jp; source = "s4")
+            for (k, e) in st.entries
+                ReportFun._put_entry!(st2, k, e)
+            end
+            for (_, t) in st.tables
+                ReportFun._put_table!(st2, t)
+            end
+            ReportFun.save!(st2)
+            loaded = ReportFun.load_store(jp)
+            @test report(loaded, "post.hdi"; target = :latex) == report(st, "post.hdi"; target = :latex)
+            @test report(loaded, "ht.z1"; target = :text) == report(st, "ht.z1"; target = :text)
+            @test report(loaded, "ht.fisher_inf"; target = :text) == report(st, "ht.fisher_inf"; target = :text)
+            @test render_table(loaded, "mm_lrt2"; target = :latex) == render_table(st, "mm_lrt2"; target = :latex)
+            @test render_table(loaded, "vc_slope"; target = :latex) == render_table(st, "vc_slope"; target = :latex)
+            @test render_table(loaded, "ft_multi"; target = :latex) == render_table(st, "ft_multi"; target = :latex)
+            @test render_table(loaded, "glm_lrt2"; target = :latex) == render_table(st, "glm_lrt2"; target = :latex)
+        end
     end
 end
