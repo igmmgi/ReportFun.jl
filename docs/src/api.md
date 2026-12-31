@@ -71,7 +71,11 @@ ReportFun.fmt_int
 ReportFun.fmt_df
 ReportFun.fmt_p
 ReportFun.fmt_stars
+ReportFun.fmt_bf
 ReportFun.fmt_ci
+ReportFun.format_num
+ReportFun.format_ci
+ReportFun.format_stat
 ReportFun.sym_eq
 ReportFun.sym_with_df
 ReportFun.cell

@@ -155,16 +155,17 @@ struct ReportTable
     note_macro::Symbol # :tablenotes (threeparttable) or :tablenote (apa7.cls)
     source::Union{String,Nothing}
     latex_options::LatexTableOptions
+    spanners::Vector{Pair{TableText,UnitRange{Int}}}
 end
 
 _with_source(t::ReportTable, src::Union{String,Nothing}) = ReportTable(
     t.name, t.headers, t.subheaders, t.align, t.rows, t.indent_rows,
-    t.caption, t.label, t.note, t.note_macro, src, t.latex_options,
+    t.caption, t.label, t.note, t.note_macro, src, t.latex_options, t.spanners,
 )
 
 _with_name(t::ReportTable, name::AbstractString) = ReportTable(
     String(name), t.headers, t.subheaders, t.align, t.rows, t.indent_rows,
-    t.caption, t.label, t.note, t.note_macro, t.source, t.latex_options,
+    t.caption, t.label, t.note, t.note_macro, t.source, t.latex_options, t.spanners,
 )
 
 """
@@ -468,6 +469,12 @@ function _table_to_dict(tbl::ReportTable)
             "font_size" => lo.font_size,
         )
     end
+    if !isempty(tbl.spanners)
+        d["spanners"] = Any[
+            OrderedDict{String,Any}("label" => _enc(first(sp)), "cols" => Any[first(last(sp)), last(last(sp))])
+            for sp in tbl.spanners
+        ]
+    end
     return d
 end
 
@@ -485,6 +492,14 @@ function _dict_to_latex_options(d)::LatexTableOptions
     ))
 end
 
+function _dict_to_spanners(v)::Vector{Pair{TableText,UnitRange{Int}}}
+    isnothing(v) && return Pair{TableText,UnitRange{Int}}[]
+    return Pair{TableText,UnitRange{Int}}[
+        _norm_text(_dec(sp["label"])) => (Int(sp["cols"][1]):Int(sp["cols"][2]))
+        for sp in v
+    ]
+end
+
 function _dict_to_table(d)::ReportTable
     rows = Any[]
     for r in d["rows"]
@@ -498,6 +513,7 @@ function _dict_to_table(d)::ReportTable
     subh = isnothing(get(d, "subheaders", nothing)) ? nothing : TableText[_norm_text(_dec(x)) for x in d["subheaders"]]
     src = isnothing(get(d, "source", nothing)) ? nothing : string(d["source"])
     lopts = _dict_to_latex_options(get(d, "latex_options", nothing))
+    spans = _dict_to_spanners(get(d, "spanners", nothing))
     return ReportTable(
         string(d["name"]), hdrs, subh,
         Symbol[Symbol(x) for x in d["align"]], rows,
@@ -505,7 +521,7 @@ function _dict_to_table(d)::ReportTable
         _norm_text(_dec(get(d, "caption", ""))),
         string(get(d, "label", "")),
         _norm_text(_dec(get(d, "note", ""))),
-        Symbol(get(d, "note_macro", "tablenotes")), src, lopts,
+        Symbol(get(d, "note_macro", "tablenotes")), src, lopts, spans,
     )
 end
 
@@ -618,7 +634,7 @@ function _save_with_changed!(
             _write_atomic(out_path, core)
 
             tables_r = OrderedDict{String,Any}(
-                k => OrderedDict(string(tg) => render_table(store.tables[k], store; style = style, target = tg, missing_ref = :placeholder) for tg in (:latex, :markdown, :typst))
+                k => OrderedDict(string(tg) => render_table(store.tables[k], store; style = style, target = tg, missing_ref = :placeholder) for tg in (:latex, :markdown, :typst, :html))
                 for k in sort!(collect(keys(store.tables)))
             )
             rendered = OrderedDict{String,Any}(

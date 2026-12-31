@@ -36,7 +36,8 @@ export flatten_latex, format_p
         :report_flush, :report_batch, :reset_session!,
         :export_latex, :export_quarto, :export_typst,
         :AbstractReportStyle, :style_config, :RenderContext, :render_kind, :register_symbol!,
-        :fmt_stars, :Sym, :RichText, :RawTarget, :rendered_path, :rendered_flat_map,
+        :fmt_stars, :fmt_bf, :format_num, :format_ci, :format_stat,
+        :Sym, :RichText, :RawTarget, :rendered_path, :rendered_flat_map,
     ))
 end
 

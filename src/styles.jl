@@ -30,14 +30,23 @@ Fully configurable statistical reporting style.
 - `signed_effect_size::Bool = true`: Keep the sign of directional effect sizes (`d`, `dz`); `false` reports `|d|`.
 - `ci_level::Float64 = 0.95`: Confidence level used for the CI label (`95% CI`).
 - `ci_brackets::Tuple{String,String} = ("[", "]")`: CI brackets.
-- `ci_sep::String = ", "`: Separator between CI bounds (e.g. `", "` or `" to "`).
+- `ci_sep::String = ", "`: Separator between CI bounds (e.g. `", "`, `" to "`, or `"; "`).
 - `ci_prefix::Bool = true`: Include `"95% CI "` before bracketed intervals in composite strings.
+- `ci_label::String = "CI"`: Confidence-interval label (e.g. `"CI"`, `"KI"`, or `"-KI"` for `"95%-KI"`).
+- `ci_unit_position::Symbol = :inside`: Where to place units in CIs (`:inside` → `[1.99, 4.81 ms]`, `:outside` → `[1.99, 4.81] ms`, `:both` → `[1.99 ms, 4.81 ms]`).
 - `plus_sign::Bool = false`: Prepend `+` to all positive numbers (per-entry `signed = true` also available).
 - `thousands_sep::Bool = true`: Thousands separators for numbers `>= 1000` (`1,881`; `1{,}881` in LaTeX math).
+- `decimal_mark::String = "."`: Decimal separator (`"."` or `","` for German/European localization).
+- `thousands_mark::Union{String,Nothing} = nothing`: Explicit thousands separator (`nothing` defaults to `","` when `decimal_mark == "."` and `"."` when `decimal_mark == ","`).
+- `note_label::String = "Note."`: Table footnote prefix (e.g. `"Note."` or `"Anmerkung."`).
 - `micro_symbol::Symbol = :mu`: LaTeX micro prefix (`:mu` → `\\mu`, `:upgreek` → `\\upmu`, requires the `upgreek` package).
 - `anova_effect_size::Symbol = :auto`: ANOVA effect size to report (`:auto`, `:etap2`, `:etag2`, `:eta2`, `:omega2`, `:none`).
 - `sig_thresholds::Vector{Pair{Float64,String}}`: Thresholds for significance stars (`[0.001 => "***", 0.01 => "**", 0.05 => "*"]`).
 - `sig_ns::String = ""`: Label used for non-significant values when formatting stars (e.g. `""` or `"ns"`).
+- `bf_exact::Bool = true`: Format extreme Bayes factors in scientific notation (`true`) vs threshold clamping (`> 1,000` / `< 0.01`, `false`).
+- `bf_scientific_above::Float64 = 1000.0`: Upper threshold for scientific notation / clamping on Bayes factors.
+- `bf_scientific_below::Float64 = 0.01`: Lower threshold for scientific notation / clamping on Bayes factors.
+- `bf_scientific_digits::Int = 2`: Mantissa decimals for scientific-notation Bayes factors.
 """
 Base.@kwdef struct CustomStyle <: AbstractReportStyle
     name::Symbol = :custom
@@ -58,12 +67,21 @@ Base.@kwdef struct CustomStyle <: AbstractReportStyle
     ci_brackets::Tuple{String,String} = ("[", "]")
     ci_sep::String = ", "
     ci_prefix::Bool = true
+    ci_label::String = "CI"
+    ci_unit_position::Symbol = :inside
     plus_sign::Bool = false
     thousands_sep::Bool = true
+    decimal_mark::String = "."
+    thousands_mark::Union{String,Nothing} = nothing
+    note_label::String = "Note."
     micro_symbol::Symbol = :mu
     anova_effect_size::Symbol = :auto
     sig_thresholds::Vector{Pair{Float64,String}} = Pair{Float64,String}[0.001 => "***", 0.01 => "**", 0.05 => "*"]
     sig_ns::String = ""
+    bf_exact::Bool = true
+    bf_scientific_above::Float64 = 1000.0
+    bf_scientific_below::Float64 = 0.01
+    bf_scientific_digits::Int = 2
 end
 
 Base.:(==)(a::CustomStyle, b::CustomStyle) = all(getfield(a, f) == getfield(b, f) for f in fieldnames(CustomStyle))
@@ -218,6 +236,8 @@ function _style_kwargs_from_dict(conf::AbstractDict)::Dict{Symbol,Any}
             (String(v[1]), String(v[2]))
         elseif T === Vector{Pair{Float64,String}}
             _parse_sig_thresholds(v)
+        elseif T === Union{String,Nothing}
+            isnothing(v) ? nothing : String(v)
         elseif T === Float64
             Float64(v)
         elseif T === Int

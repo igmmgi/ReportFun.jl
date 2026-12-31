@@ -16,12 +16,26 @@ const _GLMModel = Union{
 _unwrap(m::StatsModels.TableRegressionModel) = m.model
 _unwrap(m) = m
 _is_linear(m::_GLMModel) = _unwrap(m) isa GLM.LinearModel
-_is_logit(m::_GLMModel) = _unwrap(m) isa GLM.GeneralizedLinearModel && nameof(typeof(GLM.Link(_unwrap(m).rr))) === :LogitLink
+
+function _exp_ratio_label(m::_GLMModel)::Union{Symbol,Nothing}
+    u = _unwrap(m)
+    u isa GLM.GeneralizedLinearModel || return nothing
+    lnk = nameof(typeof(GLM.Link(u.rr)))
+    lnk === :LogitLink && return :OR
+    if lnk === :LogLink
+        dist = nameof(typeof(u.rr.d))
+        (dist === :Poisson || dist === :NegativeBinomial) && return :IRR
+        (dist === :Bernoulli || dist === :Binomial) && return :RR
+        return :RR
+    end
+    return nothing
+end
 
 function _term_entries(m::_GLMModel, level::Real)
     ct = coeftable(m; level = level)
     ci = confint(m; level = level)
-    lin, logit = _is_linear(m), _is_logit(m)
+    lin = _is_linear(m)
+    exp_lbl = _exp_ratio_label(m)
     skind = lin ? "t" : (lowercase(strip(String(ct.colnms[ct.teststatcol]))) == "t" ? "t" : "z")
     out = Pair{String,OrderedDict{String,Any}}[]
     for (i, nm) in enumerate(String.(ct.rownms))
@@ -38,10 +52,17 @@ function _term_entries(m::_GLMModel, level::Real)
             "n_obs" => Int(nobs(m)),
         )
         skind == "t" && (raw["df"] = Float64(dof_residual(m)))
-        if logit  # display transformation of the reported log-odds estimate and CI
-            raw["or"] = exp(b)
-            raw["or_ci_low"] = exp(lo)
-            raw["or_ci_high"] = exp(hi)
+        if !isnothing(exp_lbl)  # display transformation of reported log-scale estimate and CI
+            if exp_lbl === :OR
+                raw["or"] = exp(b)
+                raw["or_ci_low"] = exp(lo)
+                raw["or_ci_high"] = exp(hi)
+            else
+                raw["exp_label"] = string(exp_lbl)
+                raw["exp_b"] = exp(b)
+                raw["exp_ci_low"] = exp(lo)
+                raw["exp_ci_high"] = exp(hi)
+            end
         end
         push!(out, nm => raw)
     end
@@ -50,12 +71,14 @@ end
 
 function ReportFun._model_table_spec(m::_GLMModel, level::Real)
     terms = _term_entries(m, level)
-    lin, logit = _is_linear(m), _is_logit(m)
+    lin = _is_linear(m)
+    exp_lbl = _exp_ratio_label(m)
     skind = isempty(terms) ? (lin ? :t : :z) : Symbol(terms[1].second["stat_kind"])
     return (
         terms = terms,
         is_linear = lin,
-        is_logit = logit,
+        is_logit = exp_lbl === :OR,
+        exp_label = exp_lbl,
         stat_kind = skind,
         df = skind === :t ? Float64(dof_residual(m)) : nothing,
         n_obs = Int(nobs(m)),

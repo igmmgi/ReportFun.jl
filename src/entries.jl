@@ -154,6 +154,13 @@ function render_kind(::Val{:anova}, e::ReportEntry, ctx::RenderContext)
         out["es"] = out[string(es_sym)] = cell(ctx, es_s)
         out["es_str"] = sym_eq(ctx, es_sym, es_s)
         push!(parts, out["es_str"])
+        elo, ehi = _optf(raw, "es_ci_low"), _optf(raw, "es_ci_high")
+        if !isnothing(elo) && !isnothing(ehi)
+            es_lvl = Float64(something(_opt(e.meta, "es_ci_level"), cfg.ci_level))
+            out["es_ci"] = fmt_ci(ctx, elo, ehi; digits = cfg.eta_digits, bounded = true, prefix = false, level = es_lvl)
+            out["es_ci_str"] = fmt_ci(ctx, elo, ehi; digits = cfg.eta_digits, bounded = true, level = es_lvl)
+            push!(parts, out["es_ci_str"])
+        end
     end
 
     eps_v = _optf(raw, "epsilon")
@@ -216,11 +223,11 @@ function _bf_pair(raw)
 end
 
 function _set_bf!(out, ctx::RenderContext, bfs, digits::Integer)
-    b01 = fmt_num(ctx, bfs.bf01; digits = digits)
-    b10 = fmt_num(ctx, bfs.bf10; digits = digits)
-    out["bf01"], out["bf10"] = cell(ctx, b01), cell(ctx, b10)
-    out["bf01_str"] = sym_eq(ctx, :bf01, b01)
-    out["bf10_str"] = sym_eq(ctx, :bf10, b10)
+    b01 = fmt_bf(ctx, bfs.bf01; digits = digits, label = :bf01)
+    b10 = fmt_bf(ctx, bfs.bf10; digits = digits, label = :bf10)
+    out["bf01"], out["bf10"] = b01.cell, b10.cell
+    out["bf01_str"] = b01.clause
+    out["bf10_str"] = b10.clause
     return out
 end
 
@@ -248,6 +255,13 @@ function render_kind(::Val{:ttest}, e::ReportEntry, ctx::RenderContext)
         out["es"] = out[string(es_sym)] = cell(ctx, es_s)
         out["es_str"] = sym_eq(ctx, es_sym, es_s)
         push!(parts, out["es_str"])
+        elo, ehi = _optf(raw, "es_ci_low"), _optf(raw, "es_ci_high")
+        if !isnothing(elo) && !isnothing(ehi)
+            es_lvl = Float64(something(_opt(e.meta, "es_ci_level"), cfg.ci_level))
+            out["es_ci"] = fmt_ci(ctx, elo, ehi; digits = cfg.es_digits, prefix = false, level = es_lvl)
+            out["es_ci_str"] = fmt_ci(ctx, elo, ehi; digits = cfg.es_digits, level = es_lvl)
+            push!(parts, out["es_ci_str"])
+        end
         break
     end
 
@@ -262,6 +276,7 @@ function render_kind(::Val{:ttest}, e::ReportEntry, ctx::RenderContext)
     if !isnothing(lo) && !isnothing(hi)
         out["ci"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit, prefix = false)
         out["ci_str"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit)
+        _meta_bool(e, "show_ci") && push!(parts, out["ci_str"])
     end
 
     for (mk, sdk) in (("m1", "sd1"), ("m2", "sd2"))
@@ -304,6 +319,8 @@ function render_kind(::Val{:regression}, e::ReportEntry, ctx::RenderContext)
     out = OrderedDict{String,String}()
     unit = _meta_str(e, "unit")
     signed = _meta_bool(e, "signed")
+    std_coef = _meta_bool(e, "standardized")
+    coef_sym = std_coef ? :beta : :b
     b_dig = _meta_int(e, "digits", cfg.stat_digits)
     skind = Symbol(something(_opt(raw, "stat_kind"), "z"))
 
@@ -311,7 +328,7 @@ function render_kind(::Val{:regression}, e::ReportEntry, ctx::RenderContext)
     se_s = fmt_num(ctx, _reqf(raw, "se"); digits = b_dig)
     st_s = fmt_num(ctx, _reqf(raw, "stat"); digits = cfg.stat_digits)
 
-    b_clause = sym_eq(ctx, :b, b_s; unit = unit)
+    b_clause = sym_eq(ctx, coef_sym, b_s; unit = unit)
     se_clause = sym_eq(ctx, :SE, se_s)
     df_v = _optf(raw, "df")
     stat_clause = if skind === :t && !isnothing(df_v)
@@ -326,6 +343,10 @@ function render_kind(::Val{:regression}, e::ReportEntry, ctx::RenderContext)
     out["se"] = cell(ctx, se_s)
     out["stat"] = out[string(skind)] = cell(ctx, st_s)
     out["b_str"], out["se_str"], out["stat_str"] = b_clause, se_clause, stat_clause
+    if std_coef
+        out["beta"] = out["b"]
+        out["beta_str"] = b_clause
+    end
     out["stat_p_str"] = "$(stat_clause), $(pp.clause)"
 
     lo, hi = _optf(raw, "ci_low"), _optf(raw, "ci_high")
@@ -334,29 +355,59 @@ function render_kind(::Val{:regression}, e::ReportEntry, ctx::RenderContext)
         out["ci_str"] = fmt_ci(ctx, lo, hi; digits = b_dig, signed = signed, unit = unit)
     end
 
-    or_v = _optf(raw, "or")
-    if !isnothing(or_v)
-        or_s = fmt_num(ctx, or_v; digits = cfg.es_digits)
-        out["or"] = cell(ctx, or_s)
-        or_eq = sym_eq(ctx, :OR, or_s)
-        out["or_eq"] = or_eq
-        olo, ohi = _optf(raw, "or_ci_low"), _optf(raw, "or_ci_high")
-        if !isnothing(olo) && !isnothing(ohi)
-            out["or_ci"] = fmt_ci(ctx, olo, ohi; digits = cfg.es_digits, prefix = false)
-            out["or_str"] = "$(or_eq), $(fmt_ci(ctx, olo, ohi; digits = cfg.es_digits))"
+    exp_sym = Symbol(something(_opt(raw, "exp_label"), "OR"))
+    exp_v = _optf(raw, "exp_b")
+    isnothing(exp_v) && (exp_v = _optf(raw, "or"))
+    exp_str = nothing
+    if !isnothing(exp_v)
+        lc = lowercase(string(exp_sym))
+        ev_s = fmt_num(ctx, exp_v; digits = cfg.es_digits)
+        out[lc] = cell(ctx, ev_s)
+        ev_eq = sym_eq(ctx, exp_sym, ev_s)
+        out["$(lc)_eq"] = ev_eq
+        elo = _optf(raw, "exp_ci_low"); isnothing(elo) && (elo = _optf(raw, "or_ci_low"))
+        ehi = _optf(raw, "exp_ci_high"); isnothing(ehi) && (ehi = _optf(raw, "or_ci_high"))
+        if !isnothing(elo) && !isnothing(ehi)
+            out["$(lc)_ci"] = fmt_ci(ctx, elo, ehi; digits = cfg.es_digits, prefix = false)
+            exp_str = "$(ev_eq), $(fmt_ci(ctx, elo, ehi; digits = cfg.es_digits))"
         else
-            out["or_str"] = or_eq
+            exp_str = ev_eq
+        end
+        out["$(lc)_str"] = exp_str
+        if exp_sym !== :OR
+            out["exp_b"] = out[lc]
+            out["exp_str"] = exp_str
         end
     end
 
     parts = String[]
-    (_meta_bool(e, "show_or") && haskey(out, "or_str")) && push!(parts, out["or_str"])
-    append!(parts, (b_clause, se_clause, stat_clause, pp.clause))
+    ((_meta_bool(e, "show_or") || _meta_bool(e, "show_exp")) && !isnothing(exp_str)) && push!(parts, exp_str)
+    push!(parts, b_clause)
+    (_meta_bool(e, "show_ci") && haskey(out, "ci_str")) && push!(parts, out["ci_str"])
+    append!(parts, (se_clause, stat_clause, pp.clause))
     out[""] = join(parts, ", ")
     return out
 end
 
 # ── Descriptive statistics ──────────────────────────────────────────────────────────────
+
+function _fmt_pm_str(ctx::RenderContext, m_s::AbstractString, spread_s::AbstractString, unit::AbstractString)::String
+    pm = _pm_op(ctx)
+    if is_math_target(ctx)
+        return "\$$(m_s) $(pm) $(spread_s)$(unit_math(ctx, unit))\$"
+    end
+    return "$(m_s) $(pm) $(spread_s)$(unit_text(ctx, unit))"
+end
+
+function _fmt_iqr_range_clause(ctx::RenderContext, q1_s::AbstractString, q3_s::AbstractString, unit::AbstractString)::String
+    sym = symbol_markup(:IQR, ctx.target)
+    if ctx.target === :latex
+        return "\$$(sym) = $(q1_s)\\text{--}$(q3_s)$(unit_math(ctx, unit))\$"
+    elseif ctx.target === :typst
+        return "\$$(sym) = $(q1_s) \"–\" $(q3_s)$(unit_math(ctx, unit))\$"
+    end
+    return "$(sym) = $(q1_s)$(en_dash(ctx))$(q3_s)$(unit_text(ctx, unit))"
+end
 
 function render_kind(::Val{:descriptive}, e::ReportEntry, ctx::RenderContext)
     raw, cfg = e.raw, ctx.cfg
@@ -372,6 +423,7 @@ function render_kind(::Val{:descriptive}, e::ReportEntry, ctx::RenderContext)
     isnothing(n) || (out["n"] = fmt_int(ctx, n))
 
     m = _opt(raw, "mean")
+    m_s = nothing
     if m isa Real
         m_s = num(Float64(m); s = signed)
         out["m"] = is_math_target(ctx) ? math_wrap(ctx, m_s * unit_math(ctx, unit)) : m_s * unit_text(ctx, unit)
@@ -384,7 +436,11 @@ function render_kind(::Val{:descriptive}, e::ReportEntry, ctx::RenderContext)
         v_s = num(v)
         out[k] = cell(ctx, v_s)
         out["$(k)_str"] = sym_eq(ctx, sym, v_s; unit = unit)
-        haskey(out, "m_str") && (out["m_$(k)_str"] = "$(out["m_str"]), $(out["$(k)_str"])")
+        if !isnothing(m_s)
+            out["m_$(k)_str"] = "$(out["m_str"]), $(out["$(k)_str"])"
+            pm_key = k == "sd" ? "m_pm_sd" : "m_pm_se"
+            out[pm_key] = _fmt_pm_str(ctx, m_s, v_s, unit)
+        end
     end
     haskey(out, "m_num") && haskey(out, "sd") && (out["m_sd_cell"] = "$(out["m_num"]) ($(out["sd"]))")
 
@@ -398,6 +454,18 @@ function render_kind(::Val{:descriptive}, e::ReportEntry, ctx::RenderContext)
             out["iqr"] = cell(ctx, num(iqr))
             out["iqr_str"] = sym_eq(ctx, :IQR, num(iqr); unit = unit)
             out["mdn_iqr_str"] = "$(out["mdn_str"]), $(out["iqr_str"])"
+        end
+    end
+
+    q1, q3 = _optf(raw, "q1"), _optf(raw, "q3")
+    if !isnothing(q1) && !isnothing(q3)
+        q1_s, q3_s = num(q1; s = signed), num(q3; s = signed)
+        out["q1"], out["q3"] = cell(ctx, q1_s), cell(ctx, q3_s)
+        out["iqr_range"] = "$(out["q1"])$(en_dash(ctx))$(out["q3"])" * unit_text(ctx, unit)
+        out["iqr_range_str"] = _fmt_iqr_range_clause(ctx, q1_s, q3_s, unit)
+        if haskey(out, "mdn_str")
+            out["mdn_quartiles_str"] = "$(out["mdn_str"]), $(out["iqr_range_str"])"
+            out["mdn_quartiles_cell"] = "$(out["mdn"]) ($(out["q1"])$(en_dash(ctx))$(out["q3"]))"
         end
     end
 
@@ -421,11 +489,16 @@ function render_kind(::Val{:descriptive}, e::ReportEntry, ctx::RenderContext)
     end
 
     order = if disp === :auto
-        ("m_sd_str", "m_ci_str", "m_sem_str", "m_str", "mdn_iqr_str", "mdn_str")
+        ("m_sd_str", "m_ci_str", "m_sem_str", "m_str", "mdn_quartiles_str", "mdn_iqr_str", "mdn_str")
     else
-        (Dict(:m_sd => "m_sd_str", :m_only => "m_str", :m_ci => "m_ci_str", :m_sem => "m_sem_str",
-              :mdn_iqr => "mdn_iqr_str", :mdn_only => "mdn_str", :cell_m_sd => "m_sd_cell")[disp],
-         "m_sd_str", "m_str", "mdn_str")
+        disp_map = Dict(
+            :m_sd => "m_sd_str", :m_only => "m_str", :m_ci => "m_ci_str", :m_sem => "m_sem_str",
+            :m_pm_sd => "m_pm_sd", :m_pm_se => "m_pm_se",
+            :mdn_iqr => "mdn_iqr_str", :mdn_quartiles => "mdn_quartiles_str",
+            :mdn_only => "mdn_str", :cell_m_sd => "m_sd_cell", :cell_mdn_quartiles => "mdn_quartiles_cell",
+        )
+        haskey(disp_map, disp) || throw(ArgumentError("Unsupported descriptive display mode :$disp"))
+        (disp_map[disp], "m_sd_str", "m_str", "mdn_str")
     end
     root = findfirst(k -> haskey(out, k), collect(order))
     isnothing(root) && throw(ArgumentError("Descriptive entry needs at least a mean or median"))
@@ -494,7 +567,8 @@ end
 function render_kind(::Val{:correlation}, e::ReportEntry, ctx::RenderContext)
     raw, cfg = e.raw, ctx.cfg
     out = OrderedDict{String,String}()
-    sym = string(something(_opt(raw, "method"), "pearson")) == "spearman" ? :rho : :r
+    meth = string(something(_opt(raw, "method"), "pearson"))
+    sym = meth == "spearman" ? :rho : (meth == "kendall" ? :tau : :r)
     dig = _meta_int(e, "digits", cfg.stat_digits)
     r_s = fmt_num(ctx, _reqf(raw, "r"); digits = dig, bounded = true)
     out["r"] = out[string(sym)] = cell(ctx, r_s)
@@ -512,7 +586,9 @@ function render_kind(::Val{:correlation}, e::ReportEntry, ctx::RenderContext)
         out["ci"] = fmt_ci(ctx, lo, hi; digits = dig, bounded = true, prefix = false)
         out["ci_str"] = fmt_ci(ctx, lo, hi; digits = dig, bounded = true)
     end
-    out[""] = (_meta_bool(e, "partial") ? "partial " : "") * "$(stat_str), $(pp.clause)"
+    parts = String[(_meta_bool(e, "partial") ? "partial " : "") * stat_str, pp.clause]
+    (_meta_bool(e, "show_ci") && haskey(out, "ci_str")) && push!(parts, out["ci_str"])
+    out[""] = join(parts, ", ")
     return out
 end
 
@@ -530,10 +606,10 @@ end
 # ── Chi-square ──────────────────────────────────────────────────────────────────────────
 
 function render_kind(::Val{:chisq}, e::ReportEntry, ctx::RenderContext)
-    raw = e.raw
+    raw, cfg = e.raw, ctx.cfg
     out = OrderedDict{String,String}()
     df_s = fmt_df(ctx, _reqf(raw, "df"))
-    c_s = fmt_num(ctx, _reqf(raw, "chisq"); digits = ctx.cfg.stat_digits)
+    c_s = fmt_num(ctx, _reqf(raw, "chisq"); digits = cfg.stat_digits)
     n_v = _opt(raw, "n")
     inside = df_s
     if !isnothing(n_v)
@@ -543,7 +619,19 @@ function render_kind(::Val{:chisq}, e::ReportEntry, ctx::RenderContext)
     out["df"], out["chisq"] = df_s, cell(ctx, c_s)
     out["stat_str"] = sym_eq(ctx, :chisq, c_s; lhs = sym_with_df(ctx, :chisq, inside))
     pp = _set_p!(out, ctx, _reqf(raw, "p"))
-    out[""] = "$(out["stat_str"]), $(pp.clause)"
+    parts = String[out["stat_str"], pp.clause]
+
+    for (k, sym, bnd) in (("V", :V, true), ("phi", :phi, true), ("w", :w, false))
+        ev = _optf(raw, k)
+        isnothing(ev) && continue
+        es_s = fmt_num(ctx, ev; digits = cfg.es_digits, bounded = bnd)
+        out["es"] = out[k] = cell(ctx, es_s)
+        out["es_str"] = sym_eq(ctx, sym, es_s)
+        push!(parts, out["es_str"])
+        break
+    end
+
+    out[""] = join(parts, ", ")
     return out
 end
 
@@ -607,3 +695,19 @@ function render_kind(::Val{:stat}, e::ReportEntry, ctx::RenderContext)
     out[""] = join(parts, ", ")
     return out
 end
+
+# ── Rich MIME display for ReportEntry (REPL, Pluto, Jupyter, Quarto-Julia) ──────────────
+
+function _safe_render_entry(e::ReportEntry, target::Symbol)::String
+    try
+        return render_entry_map(e, APA7(); target = target)[""]
+    catch
+        return "ReportEntry(:$(e.kind), $(length(e.raw)) raw keys)"
+    end
+end
+
+Base.show(io::IO, e::ReportEntry) = print(io, "ReportEntry(:$(e.kind), ", repr(_safe_render_entry(e, :text)), ")")
+Base.show(io::IO, ::MIME"text/plain", e::ReportEntry) = print(io, _safe_render_entry(e, :text))
+Base.show(io::IO, ::MIME"text/html", e::ReportEntry) = print(io, _safe_render_entry(e, :html))
+Base.show(io::IO, ::MIME"text/markdown", e::ReportEntry) = print(io, _safe_render_entry(e, :markdown))
+Base.show(io::IO, ::MIME"text/latex", e::ReportEntry) = print(io, _safe_render_entry(e, :latex))

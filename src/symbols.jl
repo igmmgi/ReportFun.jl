@@ -10,7 +10,7 @@ _upright_row(s::String) = _symrow("\\text{$(s)}", "upright(\"$(s)\")", s, s, s)
 
 const SYMBOLS = Dict{Symbol,SymbolRow}(
     # Italic single-letter statistics
-    (Symbol(s) => _italic_row(s) for s in ("M", "N", "n", "b", "t", "z", "F", "U", "W", "H", "r", "d", "p", "P", "B", "Q", "V", "R", "k"))...,
+    (Symbol(s) => _italic_row(s) for s in ("M", "N", "n", "b", "t", "z", "F", "U", "W", "H", "r", "d", "p", "P", "B", "Q", "V", "R", "k", "w"))...,
     # Italic multi-letter statistics (APA italicizes SD, SE, Mdn, BF, MSE, SS, df)
     :SD => _italic_word_row("SD"),
     :SE => _italic_word_row("SE"),
@@ -25,9 +25,13 @@ const SYMBOLS = Dict{Symbol,SymbolRow}(
     :IQR => _upright_row("IQR"),
     :OR => _upright_row("OR"),
     :RR => _upright_row("RR"),
+    :HR => _upright_row("HR"),
+    :IRR => _upright_row("IRR"),
     :AUC => _upright_row("AUC"),
     :ICC => _upright_row("ICC"),
     # Subscripted / Greek symbols
+    :beta => _symrow("\\beta", "beta", "\$\\beta\$", "<i>&beta;</i>", "beta"),
+    :phi => _symrow("\\phi", "phi", "\$\\phi\$", "<i>&phi;</i>", "phi"),
     :Fc => _symrow("F_{c}", "F_c", "*F*~c~", "<i>F</i><sub>c</sub>", "Fc"),
     :W_mauchly => _italic_row("W"),
     :dz => _symrow("d_{z}", "d_z", "\$d_{z}\$", "<i>d</i><sub>z</sub>", "dz"),
@@ -54,7 +58,7 @@ const SYMBOLS = Dict{Symbol,SymbolRow}(
 
 # Quantities bounded in [-1, 1] (leading zero controlled by `leading_zero_bounded`)
 const BOUNDED_SYMBOLS = Set{Symbol}([
-    :p, :P, :r, :rho, :tau, :etap2, :etag2, :eta2, :omega2, :epsilon2,
+    :p, :P, :r, :rho, :tau, :phi, :etap2, :etag2, :eta2, :omega2, :epsilon2,
     :eps, :eps_gg, :eps_hf, :W_mauchly, :R2, :R2_adj, :p_min, :p_adj, :p_fwer,
 ])
 

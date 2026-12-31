@@ -35,6 +35,10 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             @test Base.ispublic(ReportFun, :report_batch) && !Base.isexported(ReportFun, :report_batch)
             @test Base.ispublic(ReportFun, :LatexTableOptions) && !Base.isexported(ReportFun, :LatexTableOptions)
             @test Base.ispublic(ReportFun, :fmt_stars) && !Base.isexported(ReportFun, :fmt_stars)
+            @test Base.ispublic(ReportFun, :fmt_bf) && !Base.isexported(ReportFun, :fmt_bf)
+            @test Base.ispublic(ReportFun, :format_num) && !Base.isexported(ReportFun, :format_num)
+            @test Base.ispublic(ReportFun, :format_ci) && !Base.isexported(ReportFun, :format_ci)
+            @test Base.ispublic(ReportFun, :format_stat) && !Base.isexported(ReportFun, :format_stat)
         end
     end
 
@@ -1091,6 +1095,254 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
                 run(pipeline(Cmd(`quarto typst compile all_tables.typ all_tables.pdf`; dir = dir); stdout = devnull))
                 @test isfile(joinpath(dir, "all_tables.pdf"))
             end
+        end
+    end
+
+    @testset "Spanners, richer DataFrame tables, HTML/text targets & MIME display (2.1–2.3)" begin
+        # Explicit spanners across all 5 targets + JSON round-trip
+        tbl_sp = ReportTable(
+            "sp_tbl",
+            ["Previous", "Current", :M, :SD, :M, :SD],
+            [
+                ["Congruent", "Congruent", 524.1, 17.5, 4.2, 2.1],
+                ["Congruent", "Incongruent", 577.8, 22.6, 8.9, 3.4],
+            ];
+            spanners = ["Reaction Time (ms)" => 3:4, "Error Rate (%)" => 5:6],
+            align = [:l, :l, :r, :r, :r, :r],
+            caption = "Performance by Condition",
+            note = "Values are condition means.",
+            label = "tbl-perf",
+        )
+        tex_sp = render_table(tbl_sp; target = :latex)
+        @test occursin("\\multicolumn{2}{c}{Reaction Time (ms)} & \\multicolumn{2}{c}{Error Rate (\\%)}", tex_sp)
+        @test occursin("\\cmidrule(lr){3-4} \\cmidrule(lr){5-6}", tex_sp)
+
+        typ_sp = render_table(tbl_sp; target = :typst)
+        @test occursin("table.cell(colspan: 2, align: center)[Reaction Time (ms)]", typ_sp)
+        @test occursin("table.hline(start: 2, end: 4, stroke: 0.4pt)", typ_sp)
+
+        md_sp = render_table(tbl_sp; target = :markdown)
+        @test occursin("Reaction Time (ms): *M*", md_sp) && occursin("Error Rate (%): *SD*", md_sp)
+
+        html_sp = render_table(tbl_sp; target = :html)
+        @test occursin("<table class=\"reportfun-table\" id=\"tbl-perf\"", html_sp)
+        @test occursin("<th colspan=\"2\"", html_sp) && occursin("Reaction Time (ms)", html_sp)
+        @test occursin("<em>Note.</em>", html_sp)
+
+        txt_sp = render_table(tbl_sp; target = :text)
+        @test occursin("Reaction Time (ms)", txt_sp) && occursin("Error Rate (%)", txt_sp)
+        @test occursin("524.10", txt_sp) && occursin("Note. Values are condition means.", txt_sp)
+
+        # Validation of bad spanners
+        @test_throws ArgumentError ReportTable(["A", "B"], [["x", 1]]; spanners = ["Bad" => 2:3])
+        @test_throws ArgumentError ReportTable(["A", "B", "C"], [["x", 1, 2]]; spanners = ["S1" => 1:2, "S2" => 2:3])
+
+        # Richer DataFrame -> ReportTable: group_col, int_cols, pct_cols, combine_cols
+        df_rich = DataFrame(
+            Exp = ["Exp 1", "Exp 1", "Exp 2", "Exp 2"],
+            Cond = ["Congruent", "Incongruent", "Congruent", "Incongruent"],
+            N = [30.0, 30.0, 1200.0, 1200.0],
+            M = [524.1, 577.8, 510.2, 555.4],
+            SD = [17.5, 22.6, 15.2, 19.8],
+            Acc = [95.8, 91.1, 96.2, 92.5],
+            Lo = [517.6, 569.4, 505.0, 548.1],
+            Hi = [530.6, 586.2, 515.4, 562.7],
+        )
+        t_df = ReportTable(
+            "df_rich", df_rich;
+            group_col = :Exp,
+            int_cols = [:N],
+            pct_cols = [:Acc],
+            combine_cols = [(:M, :SD) => :m_sd, (:Lo, :Hi) => :ci],
+            digits = 1,
+        )
+        tex_df = render_table(t_df; target = :latex)
+        @test occursin("\\textit{Exp 1}", tex_df) && occursin("\\textit{Exp 2}", tex_df)
+        @test occursin("\\quad Congruent & 30 & 524.1 (17.5) & 95.8\\% & \$[517.6, 530.6]\$", tex_df)
+        @test occursin("1{,}200", tex_df)
+
+        # combine_cols with :m_pm_sd
+        t_pm = ReportTable("df_pm", df_rich; columns = [:Cond, :M, :SD], combine_cols = [(:M, :SD) => :m_pm_sd], digits = 1)
+        @test occursin("\$524.1 \\pm 17.5\$", render_table(t_pm; target = :latex))
+        @test occursin("524.1 ± 17.5", render_table(t_pm; target = :text))
+        @test occursin("524.1 &plusmn; 17.5", render_table(t_pm; target = :html))
+
+        # Batch descriptives from summary DataFrame (key_cols + table = true)
+        st_b = ReportFun.ReportStore()
+        df_cells = DataFrame(
+            Prev = ["Congruent", "Congruent", "Incongruent", "Incongruent"],
+            Curr = ["Congruent", "Incongruent", "Congruent", "Incongruent"],
+            M = [524.1, 577.8, 541.6, 561.8],
+            SD = [17.5, 22.6, 20.1, 22.8],
+            N = [30, 30, 30, 30],
+        )
+        @test (df_cells |> report!(st_b, "cells"; key_cols = [:Prev, :Curr], unit = "ms", digits = 1, table = "cells_tbl")) === df_cells
+        @test report(st_b, "cells.congruent_incongruent.m"; target = :text) == "577.8 ms"
+        @test report(st_b, "cells.congruent_incongruent.m_pm_sd"; target = :text) == "577.8 ± 22.6 ms"
+        @test report(st_b, "cells.incongruent_congruent.n"; target = :text) == "30"
+        @test haskey(st_b.tables, "cells_tbl")
+
+        # Multi-DV EmmeansResult format = :columns automatically uses spanners
+        rng = MersenneTwister(7)
+        df_em = DataFrame(
+            id = repeat(1:10, inner = 2),
+            Cond = repeat(["A", "B"], outer = 10),
+            RT = 500 .+ 30 .* repeat([0, 1], outer = 10) .+ 10 .* randn(rng, 20),
+            ER = 5 .+ 3 .* repeat([0, 1], outer = 10) .+ randn(rng, 20),
+        )
+        em1 = emmeans(anova(df_em, :RT, :id; within = [:Cond]))
+        em2 = emmeans(anova(df_em, :ER, :id; within = [:Cond]))
+        t_em_sp = ReportTable(["RT (ms)" => em1, "Error (%)" => em2]; effect = "Cond", format = :columns, columns = [:M, :SD], digits = [0, 1])
+        @test length(t_em_sp.spanners) == 2
+        @test occursin("\\multicolumn{2}{c}{RT (ms)}", render_table(t_em_sp; target = :latex))
+        @test occursin("\\cmidrule(lr){2-3} \\cmidrule(lr){4-5}", render_table(t_em_sp; target = :latex))
+
+        # Rich MIME show methods on ReportTable (including unresolved ReportRef) and ReportEntry
+        t_ref = ReportTable("ref_show", ["K", "V"], [["A", ReportRef("missing.key")]])
+        @test occursin("??missing.key??", sprint(show, MIME("text/plain"), t_ref))
+        @test occursin("<table", sprint(show, MIME("text/html"), tbl_sp))
+        @test occursin("| Previous |", sprint(show, MIME("text/markdown"), tbl_sp))
+        @test occursin("\\begin{table}", sprint(show, MIME("text/latex"), tbl_sp))
+        @test startswith(sprint(show, tbl_sp), "ReportTable(\"sp_tbl\"")
+
+        e_show = ReportFun.ReportEntry(:anova, Dict("dfn" => 1.0, "dfd" => 29.0, "F" => 10.5, "p" => 0.003))
+        @test sprint(show, MIME("text/plain"), e_show) == "F(1, 29) = 10.50, p = .003"
+        @test sprint(show, MIME("text/html"), e_show) == "<i>F</i>(1, 29) = 10.50, <i>p</i> = .003"
+        @test sprint(show, MIME("text/markdown"), e_show) == "*F*(1, 29) = 10.50, *p* = .003"
+        @test sprint(show, MIME("text/latex"), e_show) == "\$F(1, 29) = 10.50\$, \$p = .003\$"
+        @test occursin("ReportEntry(:nope", sprint(show, ReportFun.ReportEntry(:nope, Dict{String,Any}())))
+
+        # JSON round-trip + real pdflatex & Typst compile of spanners table
+        mktempdir() do dir
+            jp = joinpath(dir, "sp.json")
+            st_sp = ReportFun.ReportStore(jp; source = "sp")
+            report!(st_sp, tbl_sp)
+            ReportFun.save!(st_sp)
+            s_re = ReportFun.load_store(jp)
+            @test s_re.tables["sp_tbl"].spanners == tbl_sp.spanners
+            @test render_table(s_re, "sp_tbl"; target = :latex) == tex_sp
+            @test render_table(s_re, "sp_tbl"; target = :html) == html_sp
+            rendered_j = JSON.parse(read(ReportFun.rendered_path(jp), String))
+            @test haskey(rendered_j["tables"]["sp_tbl"], "html")
+
+            if HAS_PDFLATEX
+                write(joinpath(dir, "sp.tex"), """
+                \\documentclass{article}
+                \\usepackage{amsmath,booktabs,threeparttable}
+                \\begin{document}
+                $(tex_sp)
+                $(tex_df)
+                \\end{document}
+                """)
+                run(pipeline(Cmd(`pdflatex -interaction=nonstopmode -halt-on-error sp.tex`; dir = dir); stdout = devnull))
+                @test isfile(joinpath(dir, "sp.pdf"))
+            end
+            if HAS_QUARTO
+                ReportFun.export_typst(s_re, joinpath(dir, "rep.typ"))
+                write(joinpath(dir, "sp.typ"), "#import \"rep.typ\": rep-table\n#rep-table(\"sp_tbl\")\n")
+                run(pipeline(Cmd(`quarto typst compile sp.typ sp.pdf`; dir = dir); stdout = devnull))
+                @test isfile(joinpath(dir, "sp.pdf"))
+            end
+        end
+    end
+
+    @testset "Formatting edge cases, standalone helpers & localization (2.4)" begin
+        st = ReportFun.ReportStore()
+
+        # Chi-square effect sizes (V, phi, w)
+        report!(st, "chi.v"; chisq = 8.41, df = 2, p = 0.015, n = 80, V = 0.324)
+        report!(st, "chi.phi"; chisq = 5.12, df = 1, p = 0.024, phi = 0.253)
+        report!(st, "chi.w"; chisq = 12.0, df = 3, p = 0.007, w = 0.412)
+        @test report(st, "chi.v"; target = :latex) == "\$\\chi^{2}(2, N = 80) = 8.41\$, \$p = .015\$, \$V = .32\$"
+        @test report(st, "chi.phi"; target = :latex) == "\$\\chi^{2}(1) = 5.12\$, \$p = .024\$, \$\\phi = .25\$"
+        @test report(st, "chi.w"; target = :latex) == "\$\\chi^{2}(3) = 12.00\$, \$p = .007\$, \$w = 0.41\$"
+
+        # Kendall's tau + show_ci on correlation
+        report!(st, "cor.tau"; tau = 0.423, p = 0.003, ci = (0.18, 0.62), show_ci = true)
+        @test report(st, "cor.tau"; target = :latex) == "\$\\tau = .42\$, \$p = .003\$, 95\\% CI \$[.18, .62]\$"
+        @test report(st, "cor.tau.tau"; target = :text) == ".42"
+
+        # Effect-size CIs on ANOVA (90% CI) & t-test (95% CI) + show_ci on t-test & regression
+        report!(st, "aov.ci"; F = 18.2, df = (1, 29), p = 0.0002, etap2 = 0.386, es_ci = (0.162, 0.561), es_ci_level = 0.90)
+        @test report(st, "aov.ci"; target = :latex) ==
+              "\$F(1, 29) = 18.20\$, \$p < .001\$, \$\\eta_{p}^{2} = .386\$, 90\\% CI \$[.162, .561]\$"
+
+        report!(st, "tt.ci"; t = 3.50, df = 29, p = 0.0015, dz = 0.64, es_ci = (0.24, 1.03),
+                diff = 12.4, ci = (5.2, 19.6), show_ci = true, unit = "ms", digits = 1)
+        @test report(st, "tt.ci"; target = :text) ==
+              "t(29) = 3.50, p = .002, dz = 0.64, 95% CI [0.24, 1.03], 95% CI [5.2, 19.6 ms]"
+
+        # Descriptives: M ± SD, M ± SE, and quartiles (Q1, Q3)
+        report!(st, "d.pm"; mean = 524.1, sd = 17.5, sem = 3.2, unit = "ms", digits = 1, display = :m_pm_sd)
+        @test report(st, "d.pm"; target = :latex) == "\$524.1 \\pm 17.5\\,\\text{ms}\$"
+        @test report(st, "d.pm"; target = :text) == "524.1 ± 17.5 ms"
+        @test report(st, "d.pm.m_pm_se"; target = :text) == "524.1 ± 3.2 ms"
+
+        report!(st, "d.q"; median = 5.0, quartiles = (3.0, 7.0), unit = "ms", digits = 1)
+        @test report(st, "d.q"; target = :latex) == "\$\\mathit{Mdn} = 5.0\\,\\text{ms}\$, \$\\text{IQR} = 3.0\\text{--}7.0\\,\\text{ms}\$"
+        @test report(st, "d.q"; target = :text) == "Mdn = 5.0 ms, IQR = 3.0–7.0 ms"
+        @test report(st, "d.q.mdn_quartiles_cell"; target = :text) == "5.0 (3.0–7.0)"
+
+        # Extreme Bayes factors: scientific notation (default bf_exact = true) vs threshold clamping (bf_exact = false)
+        report!(st, "bf.huge"; bf10 = 4.2e8)
+        report!(st, "bf.tiny"; bf01 = 0.0003)
+        @test report(st, "bf.huge"; target = :latex) == "\$\\mathit{BF}_{10} = 4.20 \\times 10^{8}\$"
+        @test report(st, "bf.tiny"; target = :latex) == "\$\\mathit{BF}_{01} = 3.00 \\times 10^{-4}\$"
+        @test report(st, "bf.huge"; style = APA7(bf_exact = false), target = :latex) == "\$\\mathit{BF}_{10} > 1{,}000\$"
+        @test report(st, "bf.tiny"; style = APA7(bf_exact = false), target = :latex) == "\$\\mathit{BF}_{01} < 0.01\$"
+
+        # Regression: standardized beta, show_ci, HR/IRR/RR & Poisson LogLink auto-IRR
+        report!(st, "reg.std"; b = 0.42, se = 0.11, t = 3.82, df = 48, p = 0.0004, ci = (0.20, 0.64),
+                standardized = true, show_ci = true)
+        @test report(st, "reg.std"; target = :latex) ==
+              "\$\\beta = 0.42\$, 95\\% CI \$[0.20, 0.64]\$, \$\\mathit{SE} = 0.11\$, \$t(48) = 3.82\$, \$p < .001\$"
+        @test report(st, "reg.std.beta_str"; target = :text) == "beta = 0.42"
+
+        report!(st, "reg.hr"; b = 0.693, se = 0.20, z = 3.47, p = 0.0005, ci = (0.30, 1.09),
+                exp_ratio = true, exp_label = :HR, show_exp = true)
+        @test startswith(report(st, "reg.hr"; target = :latex), "\$\\text{HR} = 2.00\$, 95\\% CI ")
+        @test haskey(st, "reg.hr.hr_str") && haskey(st, "reg.hr.exp_str")
+
+        rng = MersenneTwister(55)
+        df_pois = DataFrame(x = randn(rng, 60), y = [rand(rng) < 0.5 ? 1 : (rand(rng) < 0.5 ? 2 : 4) for _ in 1:60])
+        pois_fit = glm(@formula(y ~ 1 + x), df_pois, Poisson(), LogLink())
+        pois_fit |> report!(st, "pois")
+        @test haskey(st, "pois.x.irr") && haskey(st, "pois.x.irr_str")
+        @test occursin("\\text{IRR}", render_table(ReportTable(pois_fit); target = :latex))
+
+        # CI unit placement (:inside, :outside, :both)
+        @test ReportFun.format_ci(1.99, 4.81, APA7(ci_unit_position = :inside); unit = "ms") == "95% CI [1.99, 4.81 ms]"
+        @test ReportFun.format_ci(1.99, 4.81, APA7(ci_unit_position = :outside); unit = "ms") == "95% CI [1.99, 4.81] ms"
+        @test ReportFun.format_ci(1.99, 4.81, APA7(ci_unit_position = :both); unit = "ms") == "95% CI [1.99 ms, 4.81 ms]"
+        @test ReportFun.format_ci(1.99, 4.81, APA7(ci_unit_position = :outside); unit = "ms", target = :latex) ==
+              "95\\% CI \$[1.99, 4.81]\\,\\text{ms}\$"
+
+        # Standalone format_num, format_ci, format_stat
+        @test ReportFun.format_num(1234.56; digits = 1, unit = "ms") == "1,234.6 ms"
+        @test ReportFun.format_num(0.048; digits = 3, bounded = true) == ".048"
+        @test ReportFun.format_stat(; F = 12.3, df = (1, 29), p = 0.001, etap2 = 0.30, target = :latex) ==
+              "\$F(1, 29) = 12.30\$, \$p = .001\$, \$\\eta_{p}^{2} = .300\$"
+        @test startswith(ReportFun.format_stat((t = 2.5, df = 20, p = 0.021); style = Nature()), "t(20) = 2.50, p = 0.021")
+
+        # Localization (German APA) + JSON style round-trip
+        de = APA7(decimal_mark = ",", ci_sep = "; ", ci_label = "-KI", note_label = "Anmerkung.")
+        @test ReportFun.format_num(1234.56, de; digits = 2) == "1.234,56"
+        @test ReportFun.format_num(1234.56, de; digits = 2, target = :latex) == "1.234{,}56"
+        @test format_p(0.048, de; target = :text) == "p = ,048"
+        @test format_p(0.048, de; target = :latex) == "\$p = {,}048\$"
+        @test ReportFun.format_ci(1.25, 3.75, de; target = :text) == "95%-KI [1,25; 3,75]"
+        t_de = ReportTable("de_tbl", ["Faktor", :p], [["A", ReportFun._num_cell(0.032; is_p = true)]]; note = "Test.")
+        @test occursin("\\textit{Anmerkung.} Test.", render_table(t_de; style = de, target = :latex))
+        @test occursin("Anmerkung. Test.", render_table(t_de; style = de, target = :text))
+        @test occursin("<em>Anmerkung.</em> Test.", render_table(t_de; style = de, target = :html))
+        mktempdir() do dir
+            jp = joinpath(dir, "de.json")
+            s_de = ReportFun.ReportStore(jp; source = "de", style = de)
+            report!(s_de, "m"; mean = 1234.56, sd = 12.3)
+            ReportFun.save!(s_de)
+            s_de2 = ReportFun.load_store(jp)
+            @test ReportFun.style_config(s_de2.style) == ReportFun.style_config(de)
+            @test report(s_de2, "m"; target = :text) == "M = 1.234,56, SD = 12,30"
         end
     end
 end

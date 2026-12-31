@@ -312,11 +312,18 @@ function _record_model_terms!(
     include_intercept::Bool = false,
     coef_map::Union{AbstractDict,Nothing} = nothing,
     show_or::Bool = false,
+    show_exp::Bool = false,
+    show_ci::Bool = false,
+    standardized::Bool = false,
     unit::AbstractString = "",
     signed::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
-    mk(raw, nm) = ReportEntry(:regression, raw; meta = _meta(; term = nm, show_or, unit = String(unit), signed, digits))
+    mk(raw, nm) = ReportEntry(:regression, raw; meta = _meta(;
+        term = nm, show_or, show_exp = show_exp ? true : nothing,
+        show_ci = show_ci ? true : nothing, standardized = standardized ? true : nothing,
+        unit = String(unit), signed, digits,
+    ))
     if !isnothing(term)
         nm, raw = terms[_resolve_coef(first.(terms), term)]
         _put_entry!(store, key, mk(raw, nm))
@@ -395,6 +402,9 @@ function _record_descriptives!(
     sem::Union{Real,Nothing} = nothing,
     median::Union{Real,Nothing} = nothing,
     iqr::Union{Real,Nothing} = nothing,
+    quartiles::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    q1::Union{Real,Nothing} = nothing,
+    q3::Union{Real,Nothing} = nothing,
     min::Union{Real,Nothing} = nothing,
     max::Union{Real,Nothing} = nothing,
     ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
@@ -407,7 +417,11 @@ function _record_descriptives!(
 )
     (isnothing(mean) && isnothing(median)) &&
         throw(ArgumentError("Descriptive report (key '$key') requires `mean` or `median`"))
-    raw = _raw(; n, mean, sd, sem, median, iqr, min, max)
+    if !isnothing(quartiles)
+        length(quartiles) == 2 || throw(ArgumentError("`quartiles` must have 2 elements (q1, q3) (key '$key')"))
+        q1, q3 = something(q1, quartiles[1]), something(q3, quartiles[2])
+    end
+    raw = _raw(; n, mean, sd, sem, median, iqr, q1, q3, min, max)
     _ci_raw!(raw, ci)
     return _put_entry!(store, key, ReportEntry(:descriptive, raw; meta = _meta(; scale = Float64(scale), unit = String(unit), signed, digits, display)))
 end
@@ -425,6 +439,8 @@ function _record_anova!(
     etag2::Union{Real,Nothing} = nothing,
     eta2::Union{Real,Nothing} = nothing,
     omega2::Union{Real,Nothing} = nothing,
+    es_ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    es_ci_level::Union{Real,Nothing} = nothing,
     epsilon::Union{Real,Nothing} = nothing,
     eps_gg::Union{Real,Nothing} = nothing,
     eps_hf::Union{Real,Nothing} = nothing,
@@ -472,11 +488,17 @@ function _record_anova!(
         etap2, etag2, eta2, omega2, epsilon = eps_val,
         mauchly_w, mauchly_p, mse, ssn, ssd, n_id = n,
     )
+    if !isnothing(es_ci)
+        length(es_ci) == 2 || throw(ArgumentError("`es_ci` must have 2 elements (low, high) (key '$key')"))
+        raw["es_ci_low"] = Float64(es_ci[1])
+        raw["es_ci_high"] = Float64(es_ci[2])
+    end
     meta = _meta(;
         digits,
         jackknife = jk ? true : nothing,
         epsilon_type = eps_t === :generic ? nothing : eps_t,
         show_eps = show_eps === :auto ? nothing : show_eps,
+        es_ci_level = isnothing(es_ci_level) ? nothing : Float64(es_ci_level),
     )
     return _put_entry!(store, key, ReportEntry(:anova, raw; meta = meta))
 end
@@ -500,9 +522,12 @@ function _record_ttest!(
     dz::Union{Real,Nothing} = nothing,
     d::Union{Real,Nothing} = nothing,
     g::Union{Real,Nothing} = nothing,
+    es_ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    es_ci_level::Union{Real,Nothing} = nothing,
     diff::Union{Real,Nothing} = nothing,
     se::Union{Real,Nothing} = nothing,
     ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    show_ci::Bool = false,
     means::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
     m1::Union{Real,Nothing} = nothing,
     m2::Union{Real,Nothing} = nothing,
@@ -528,8 +553,17 @@ function _record_ttest!(
     end
     raw = _raw(; df = Float64(df), t = Float64(t), p = Float64(p), dz, d, g, diff, se, m1, m2, sd1, sd2, bf01, bf10)
     _ci_raw!(raw, ci)
+    if !isnothing(es_ci)
+        length(es_ci) == 2 || throw(ArgumentError("`es_ci` must have 2 elements (low, high) (key '$key')"))
+        raw["es_ci_low"] = Float64(es_ci[1])
+        raw["es_ci_high"] = Float64(es_ci[2])
+    end
     m_sep = means_sep == " vs. " ? nothing : String(means_sep)
-    return _put_entry!(store, key, ReportEntry(:ttest, raw; meta = _meta(; unit = String(unit), signed, digits, show_bf, orientation, means_sep = m_sep)))
+    return _put_entry!(store, key, ReportEntry(:ttest, raw; meta = _meta(;
+        unit = String(unit), signed, digits, show_bf, orientation, means_sep = m_sep,
+        show_ci = show_ci ? true : nothing,
+        es_ci_level = isnothing(es_ci_level) ? nothing : Float64(es_ci_level),
+    )))
 end
 
 function _record_regression!(
@@ -542,27 +576,50 @@ function _record_regression!(
     t::Union{Real,Nothing} = nothing,
     df::Union{Real,Nothing} = nothing,
     ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    show_ci::Bool = false,
+    standardized::Bool = false,
     or::Union{Real,Nothing} = nothing,
     or_ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
     odds_ratio::Bool = false,
     show_or::Bool = false,
+    exp_b::Union{Real,Nothing} = nothing,
+    exp_ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    exp_label::Symbol = :OR,
+    exp_ratio::Bool = false,
+    show_exp::Bool = false,
     unit::AbstractString = "",
     signed::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
     (isnothing(z) && isnothing(t)) && throw(ArgumentError("Regression report (key '$key') requires `z` or `t`"))
+    exp_label in (:OR, :RR, :IRR, :HR) ||
+        throw(ArgumentError("`exp_label` must be :OR, :RR, :IRR, or :HR, got :$exp_label"))
     raw = _raw(; b = Float64(b), se = Float64(se), stat = Float64(something(t, z)),
                stat_kind = isnothing(t) ? "z" : "t", p = Float64(p), df)
     _ci_raw!(raw, ci)
-    if odds_ratio && isnothing(or)
-        or = exp(Float64(b))
-        if !isnothing(ci) && isnothing(or_ci)
-            or_ci = (exp(Float64(ci[1])), exp(Float64(ci[2])))
+    ev = isnothing(exp_b) ? or : exp_b
+    eci = isnothing(exp_ci) ? or_ci : exp_ci
+    if (odds_ratio || exp_ratio) && isnothing(ev)
+        ev = exp(Float64(b))
+        if !isnothing(ci) && isnothing(eci)
+            eci = (exp(Float64(ci[1])), exp(Float64(ci[2])))
         end
     end
-    isnothing(or) || (raw["or"] = Float64(or))
-    isnothing(or_ci) || (raw["or_ci_low"] = Float64(or_ci[1]); raw["or_ci_high"] = Float64(or_ci[2]))
-    return _put_entry!(store, key, ReportEntry(:regression, raw; meta = _meta(; show_or, unit = String(unit), signed, digits)))
+    if !isnothing(ev)
+        if exp_label === :OR
+            raw["or"] = Float64(ev)
+            isnothing(eci) || (raw["or_ci_low"] = Float64(eci[1]); raw["or_ci_high"] = Float64(eci[2]))
+        else
+            raw["exp_label"] = string(exp_label)
+            raw["exp_b"] = Float64(ev)
+            isnothing(eci) || (raw["exp_ci_low"] = Float64(eci[1]); raw["exp_ci_high"] = Float64(eci[2]))
+        end
+    end
+    return _put_entry!(store, key, ReportEntry(:regression, raw; meta = _meta(;
+        show_or, show_exp = show_exp ? true : nothing,
+        show_ci = show_ci ? true : nothing, standardized = standardized ? true : nothing,
+        unit = String(unit), signed, digits,
+    )))
 end
 
 function _record_correlation!(
@@ -570,17 +627,27 @@ function _record_correlation!(
     key::AbstractString;
     r::Union{Real,Nothing} = nothing,
     rho::Union{Real,Nothing} = nothing,
+    tau::Union{Real,Nothing} = nothing,
     p::Real,
     n::Union{Integer,Nothing} = nothing,
     df::Union{Real,Nothing} = nothing,
     ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    show_ci::Bool = false,
     partial::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
-    xor(isnothing(r), isnothing(rho)) || throw(ArgumentError("Provide exactly one of `r` or `rho` (key '$key')"))
-    raw = _raw(; r = Float64(something(r, rho)), p = Float64(p), n, df, method = isnothing(rho) ? "pearson" : "spearman")
+    count(!isnothing, (r, rho, tau)) == 1 ||
+        throw(ArgumentError("Provide exactly one of `r`, `rho`, or `tau` (key '$key')"))
+    val, meth = if !isnothing(r)
+        (r, "pearson")
+    elseif !isnothing(rho)
+        (rho, "spearman")
+    else
+        (tau, "kendall")
+    end
+    raw = _raw(; r = Float64(val), p = Float64(p), n, df, method = meth)
     _ci_raw!(raw, ci)
-    return _put_entry!(store, key, ReportEntry(:correlation, raw; meta = _meta(; partial, digits)))
+    return _put_entry!(store, key, ReportEntry(:correlation, raw; meta = _meta(; partial, show_ci = show_ci ? true : nothing, digits)))
 end
 
 function _record_bf!(
@@ -602,8 +669,11 @@ function _record_chisq!(
     df::Real,
     p::Real,
     n::Union{Integer,Nothing} = nothing,
+    V::Union{Real,Nothing} = nothing,
+    phi::Union{Real,Nothing} = nothing,
+    w::Union{Real,Nothing} = nothing,
 )
-    return _put_entry!(store, key, ReportEntry(:chisq, _raw(; chisq = Float64(chisq), df = Float64(df), p = Float64(p), n)))
+    return _put_entry!(store, key, ReportEntry(:chisq, _raw(; chisq = Float64(chisq), df = Float64(df), p = Float64(p), n, V, phi, w)))
 end
 
 function _record_stat!(
@@ -632,7 +702,7 @@ end
 
 # ── Keyword & NamedTuple inference ──────────────────────────────────────────────────────
 
-const _STAT_KWARG_KEYS = Set{Symbol}([:F, :Fc, :b, :t, :r, :rho, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :mauchly_w, :stat, :p])
+const _STAT_KWARG_KEYS = Set{Symbol}([:F, :Fc, :b, :t, :r, :rho, :tau, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :mauchly_w, :stat, :p])
 const _STAT_META_KWARGS = Set{Symbol}([:p, :df, :ci, :es, :es_name, :extra, :unit, :signed, :digits])
 const _ES_SYMBOLS = Set{Symbol}([:etap2, :etag2, :eta2, :omega2, :epsilon2, :dz, :d, :g])
 
@@ -690,7 +760,7 @@ function _report_kwargs!(store::ReportStore, key::AbstractString, kwargs)
     (:F in ks || :Fc in ks)     && return _record_anova!(store, key; kwargs...)
     :b in ks                    && return _record_regression!(store, key; kwargs...)
     :t in ks                    && return _record_ttest!(store, key; kwargs...)
-    (:r in ks || :rho in ks)    && return _record_correlation!(store, key; kwargs...)
+    (:r in ks || :rho in ks || :tau in ks) && return _record_correlation!(store, key; kwargs...)
     (:mean in ks || :median in ks) && return _record_descriptives!(store, key; kwargs...)
     :count in ks                && return _record_proportion!(store, key; kwargs...)
     (:range in ks || :low in ks) && return _record_range!(store, key; kwargs...)
@@ -746,11 +816,11 @@ function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedT
         )
     elseif hasproperty(nt, :mauchly_w) && hasproperty(nt, :p)
         _record_mauchly!(store, key; mauchly_w = nt.mauchly_w, p = nt.p, kwargs...)
-    elseif hasproperty(nt, :r) || hasproperty(nt, :rho)
+    elseif hasproperty(nt, :r) || hasproperty(nt, :rho) || hasproperty(nt, :tau)
         lo, hi = _field(nt, :ci_low, :Lower), _field(nt, :ci_high, :Upper)
         _record_correlation!(
             store, key;
-            r = _field(nt, :r), rho = _field(nt, :rho), p = nt.p,
+            r = _field(nt, :r), rho = _field(nt, :rho), tau = _field(nt, :tau), p = nt.p,
             n = _field(nt, :n), df = _field(nt, :df),
             ci = (isnothing(lo) || isnothing(hi)) ? nothing : (lo, hi),
             kwargs...,
@@ -761,6 +831,7 @@ function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedT
             store, key;
             mean = _field(nt, :mean), sd = _field(nt, :sd), sem = _field(nt, :sem),
             median = _field(nt, :median), iqr = _field(nt, :iqr),
+            q1 = _field(nt, :q1, :Q1), q3 = _field(nt, :q3, :Q3),
             min = _field(nt, :min), max = _field(nt, :max), n = _field(nt, :n),
             ci = (isnothing(lo) || isnothing(hi)) ? nothing : (lo, hi),
             kwargs...,
@@ -768,7 +839,8 @@ function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedT
     elseif hasproperty(nt, :bf01) || hasproperty(nt, :bf10)
         _record_bf!(store, key; bf01 = _field(nt, :bf01), bf10 = _field(nt, :bf10), kwargs...)
     elseif hasproperty(nt, :chisq)
-        _record_chisq!(store, key; chisq = nt.chisq, df = nt.df, p = nt.p, n = _field(nt, :n), kwargs...)
+        _record_chisq!(store, key; chisq = nt.chisq, df = nt.df, p = nt.p, n = _field(nt, :n),
+                       V = _field(nt, :V), phi = _field(nt, :phi), w = _field(nt, :w), kwargs...)
     elseif hasproperty(nt, :count) && hasproperty(nt, :total)
         _record_proportion!(store, key; count = nt.count, total = nt.total, pct = _field(nt, :pct), p = _field(nt, :p), kwargs...)
     elseif hasproperty(nt, :low) && hasproperty(nt, :high)
@@ -832,8 +904,97 @@ function report!(store::ReportStore, key::AbstractString, nt::NamedTuple; kwargs
     return _report_namedtuple!(store, key, nt; kwargs...)
 end
 
+const _DESC_COL_CANDIDATES = (
+    :mean => (:mean, :M, :Mean),
+    :sd => (:sd, :SD),
+    :sem => (:sem, :SEM, :se, :SE),
+    :median => (:median, :Mdn, :Median),
+    :iqr => (:iqr, :IQR),
+    :q1 => (:q1, :Q1, :q25),
+    :q3 => (:q3, :Q3, :q75),
+    :min => (:min, :Min),
+    :max => (:max, :Max),
+    :ci_low => (:ci_low, :Lower, :lower),
+    :ci_high => (:ci_high, :Upper, :upper),
+    :n => (:n, :N),
+)
+
+function _report_table_descriptives!(
+    store::ReportStore,
+    key::AbstractString,
+    tbl;
+    key_cols::Union{Symbol,AbstractVector{Symbol}},
+    col_map::Union{AbstractDict,Nothing} = nothing,
+    unit::AbstractString = "",
+    signed::Bool = false,
+    digits::Union{Integer,Nothing} = nothing,
+    scale::Real = 1.0,
+    display::Symbol = :auto,
+    table::Union{Bool,AbstractString} = false,
+    table_kwargs::NamedTuple = (;),
+)
+    kcols = key_cols isa Symbol ? Symbol[key_cols] : collect(Symbol, key_cols)
+    isempty(kcols) && throw(ArgumentError("`key_cols` must contain at least one column"))
+    rt = Tables.rowtable(tbl)
+    isempty(rt) && throw(ArgumentError("Cannot record descriptives from an empty table"))
+    avail = Set{Symbol}(propertynames(first(rt)))
+    for kc in kcols
+        kc in avail || throw(ArgumentError("Key column :$kc not found in table (available: $(collect(avail)))"))
+    end
+
+    resolved_cols = Dict{Symbol,Symbol}()
+    for (field, cands) in _DESC_COL_CANDIDATES
+        if !isnothing(col_map) && haskey(col_map, field)
+            c = Symbol(col_map[field])
+            c in avail || throw(ArgumentError("Mapped column :$c for :$field not found in table"))
+            resolved_cols[field] = c
+        else
+            for c in cands
+                if c in avail && !(c in kcols)
+                    resolved_cols[field] = c
+                    break
+                end
+            end
+        end
+    end
+    (haskey(resolved_cols, :mean) || haskey(resolved_cols, :median)) ||
+        throw(ArgumentError("Batch descriptives table requires a mean (`:mean`/`:M`/`:Mean`) or median (`:median`/`:Mdn`) column, or pass `col_map`"))
+
+    seen = Dict{String,Int}()
+    for r in rt
+        base_suf = join([_slugify(string(getproperty(r, kc))) for kc in kcols], "_")
+        cnt = get(seen, base_suf, 0) + 1
+        seen[base_suf] = cnt
+        suf = cnt == 1 ? base_suf : "$(base_suf)_$(cnt)"
+        full_k = isempty(key) ? suf : "$(key).$(suf)"
+
+        get_val(f) = haskey(resolved_cols, f) ? (v = getproperty(r, resolved_cols[f]); (ismissing(v) || isnothing(v)) ? nothing : v) : nothing
+        lo, hi = get_val(:ci_low), get_val(:ci_high)
+        ci = (isnothing(lo) || isnothing(hi)) ? nothing : (lo, hi)
+        _record_descriptives!(
+            store, full_k;
+            mean = get_val(:mean), sd = get_val(:sd), sem = get_val(:sem),
+            median = get_val(:median), iqr = get_val(:iqr),
+            q1 = get_val(:q1), q3 = get_val(:q3),
+            min = get_val(:min), max = get_val(:max),
+            n = get_val(:n), ci = ci,
+            scale = scale, unit = unit, signed = signed, digits = digits, display = display,
+        )
+    end
+
+    if table !== false
+        tname = table === true ? (isempty(key) ? "descriptives" : String(key)) : String(table)
+        t_dig = isnothing(digits) ? style_config(store.style).desc_digits : Int(digits)
+        _put_table!(store, ReportTable(tname, tbl; digits = t_dig, table_kwargs...))
+    end
+    return tbl
+end
+
 function report!(store::ReportStore, key::AbstractString, x; kwargs...)
     if Tables.istable(x)
+        if haskey(kwargs, :key_cols) && !isnothing(kwargs[:key_cols])
+            return _report_table_descriptives!(store, key, x; kwargs...)
+        end
         _put_table!(store, ReportTable(key, x; kwargs...))
         return x
     end
@@ -912,6 +1073,58 @@ function report(
     end
     isnothing(val) && throw(KeyError("Report key '$key' not found in ReportStore"))
     return val
+end
+
+"""
+    format_stat(; style = APA7(), target::Symbol = :text, kwargs...) -> String
+    format_stat(style::AbstractReportStyle; target::Symbol = :text, kwargs...) -> String
+    format_stat(x; style = APA7(), target::Symbol = :text, kwargs...) -> String
+    format_stat(x, style::AbstractReportStyle; target::Symbol = :text, kwargs...) -> String
+
+Store-free formatter for any statistic accepted by [`report!`](@ref) (keyword statistics,
+`NamedTuple`s, or supported package results like `HypothesisTests` / `AnovaFun` / `GLM` / `MixedModels`).
+
+```julia
+ReportFun.format_stat(; F = 12.3, df = (1, 29), p = 0.001, etap2 = 0.30, target = :latex)
+ReportFun.format_stat(paired_ttest(x, y); style = Nature(), target = :markdown)
+```
+"""
+function format_stat(
+    style::AbstractReportStyle;
+    target::Symbol = :text,
+    kwargs...,
+)::String
+    tmp = ReportStore(nothing; source = nothing, style = style, replace_source = false)
+    report!(tmp, "_"; kwargs...)
+    return report(tmp, "_"; style = style, target = target)
+end
+
+function format_stat(;
+    style::AbstractReportStyle = APA7(),
+    target::Symbol = :text,
+    kwargs...,
+)::String
+    return format_stat(style; target = target, kwargs...)
+end
+
+function format_stat(
+    x,
+    style::AbstractReportStyle;
+    target::Symbol = :text,
+    kwargs...,
+)::String
+    tmp = ReportStore(nothing; source = nothing, style = style, replace_source = false)
+    report!(tmp, "_", x; kwargs...)
+    return report(tmp, "_"; style = style, target = target)
+end
+
+function format_stat(
+    x;
+    style::AbstractReportStyle = APA7(),
+    target::Symbol = :text,
+    kwargs...,
+)::String
+    return format_stat(x, style; target = target, kwargs...)
 end
 
 # ── `@report` macro ─────────────────────────────────────────────────────────────────────

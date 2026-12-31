@@ -83,16 +83,16 @@ Call `report()` in the REPL, or open `stats.rendered.json`, to see every key wit
 
 | Keywords | Entry type |
 |---|---|
-| `F` or `Fc`, `df`, `p`, optional `etap2` / `etag2` / `eta2` / `omega2`, `eps_gg` / `eps_hf`, `mse`, `mauchly_w`/`mauchly_p` | ANOVA effect (`Fc` / `jackknife = true` for jackknife $F_c$) |
+| `F` or `Fc`, `df`, `p`, optional `etap2` / `etag2` / `eta2` / `omega2`, `es_ci`, `eps_gg` / `eps_hf`, `mse`, `mauchly_w`/`mauchly_p` | ANOVA effect (`Fc` / `jackknife = true` for jackknife $F_c$) |
 | `mauchly_w`, `p` | Mauchly's test of sphericity (bounded $W$) |
-| `t`, `df`, `p`, optional `dz` / `d` / `g`, `diff`, `ci`, `means = (m1, m2)`, `sds = (sd1, sd2)`, `bf01` | t-test |
-| `b`, `se`, `z` or `t`, `p`, optional `ci`, `odds_ratio = true` | regression term or contrast |
-| `r` or `rho`, `p`, optional `df` / `n`, `partial = true` | correlation |
-| `mean`, optional `sd`, `sem`, `min`, `max`, `ci`, `n` | descriptives |
+| `t`, `df`, `p`, optional `dz` / `d` / `g`, `es_ci`, `diff`, `ci`, `show_ci`, `means = (m1, m2)`, `sds = (sd1, sd2)`, `bf01` | t-test |
+| `b`, `se`, `z` or `t`, `p`, optional `ci`, `show_ci`, `standardized = true` ($\beta$), `odds_ratio = true` / `exp_ratio = true`, `exp_label = :OR \| :RR \| :IRR \| :HR` | regression term or contrast |
+| `r`, `rho`, or `tau`, `p`, optional `df` / `n`, `ci`, `show_ci`, `partial = true` | correlation (Pearson, Spearman, Kendall) |
+| `mean` or `median`, optional `sd`, `sem`, `iqr`, `quartiles = (q1, q3)`, `min`, `max`, `ci`, `n` | descriptives (`display = :m_pm_sd`, `:m_pm_se`, `:mdn_quartiles`, …) |
 | `count`, `total` | proportion |
 | `range = (lo, hi)` or `low`, `high` | range |
-| `bf01` or `bf10` | Bayes factor |
-| `chisq`, `df`, `p`, optional `n` | chi-squared test |
+| `bf01` or `bf10` | Bayes factor (scientific notation or clamping for extreme values) |
+| `chisq`, `df`, `p`, optional `n`, `V` / `phi` / `w` | chi-squared test (with optional Cramér's $V$, $\phi$, or Cohen's $w$) |
 | any registered symbol, e.g. `H`, `W`, `U`, `ICC` | generic statistic |
 
 Common options are `unit = "μV"`, `signed = true` (always show `+`/`−`), and `digits = 1`.
@@ -146,11 +146,28 @@ paired_ttest(x, y) |> report!("rt.comp"; means = (mean(x), mean(y)), unit = "ms"
 # \rep{rt.comp.means_str}    → 500 vs. 549 ms
 ```
 
-### Significance stars
+### Significance stars and standalone formatters
 
 Every `p`-bearing entry exposes `.stars` (`***`, `**`, `*`, or `sig_ns`, configurable via
 `sig_thresholds` and `sig_ns` on any style). `format_p(p; stars = true)` appends superscript stars
-and `format_p(p; stars = :only)` returns plain stars.
+and `format_p(p; stars = :only)` returns plain stars. Store-free helpers `ReportFun.format_num`,
+`ReportFun.format_ci`, and `ReportFun.format_stat` format one-off values without touching a store.
+
+### Batch descriptives from a summary table
+
+Pass `key_cols` when piping a grouped summary `DataFrame` into `report!` to record every row as a
+keyed `:descriptive` entry (auto-recognizing `:mean`/`:M`, `:sd`/`:SD`, `:sem`/`:SE`, `:median`/`:Mdn`,
+`:iqr`, `:q1`/`:q3`, `:min`, `:max`, `:Lower`/`:Upper`, `:n`/`:N`, or custom `col_map`):
+
+```julia
+cells |> report!("cells";
+    key_cols = [:PreviousCongruency, :CurrentCongruency],
+    unit = "ms", digits = 1,
+    table = "cell_means",
+)
+# Records inline entries cells.congruent_incongruent (.m, .sd, .m_sd_cell, ...)
+# AND registers table:cell_means.
+```
 
 ## Tables
 
@@ -196,6 +213,11 @@ summary_df |> report!("summary";
     p_cols = [:p],
     p_stars = :column,         # :column (adds star column), :attach (superscript), or false
     signed_cols = [:M],
+    int_cols = [:N],           # format as integer with thousands separator
+    pct_cols = [:Acc],         # append % / \%
+    group_col = :Experiment,   # group rows into TableGroupRow sections
+    combine_cols = [(:M, :SD) => :m_sd, (:Lower, :Upper) => :ci],
+    spanners = ["Reaction Time (ms)" => 2:3],
     digits = Dict(:M => 2, :SD => 2),
     caption = "Condition means",
     note = :auto,
@@ -203,6 +225,9 @@ summary_df |> report!("summary";
 ```
 
 Use `star_cols = [:p]` to render a numeric `p`-value column solely as significance stars.
+`render_table` supports `:latex`, `:markdown`, `:typst`, `:html`, and `:text` targets, and both
+`ReportTable` and `ReportEntry` implement rich `show` methods (`text/plain`, `text/html`,
+`text/markdown`, `text/latex`) for REPL, Pluto, Jupyter, and Quarto-Julia notebooks.
 
 ### Structured tables
 
@@ -260,9 +285,17 @@ failing the export.
 | `CustomStyle(...)` | Full control over every option |
 
 Each built-in style accepts keyword overrides, for example `APA7(micro_symbol = :upgreek)`,
-`APA7(thousands_sep = false)`, or `Nature(p_uppercase = true)`. The available options are the
-fields of `CustomStyle` (digits for each quantity, `p_min`, `p_exact`, `leading_zero_bounded`,
-`ci_brackets`, `ci_sep`, `plus_sign`, `anova_effect_size`, and so on).
+`APA7(thousands_sep = false)`, `APA7(ci_unit_position = :outside)`, `APA7(bf_exact = false)`,
+or localized German APA:
+
+```julia
+de = APA7(decimal_mark = ",", ci_sep = "; ", ci_label = "-KI", note_label = "Anmerkung.")
+```
+
+The available options are the fields of `CustomStyle` (digits for each quantity, `p_min`, `p_exact`,
+`leading_zero_bounded`, `ci_brackets`, `ci_sep`, `ci_label`, `ci_unit_position`, `decimal_mark`,
+`thousands_mark`, `note_label`, `bf_exact`, `bf_scientific_above`/`below`, `sig_thresholds`,
+`plus_sign`, `anova_effect_size`, and so on).
 
 Values are stored unrounded in `stats.json`, and the style is applied only when the files are
 written, so each number is rounded exactly once.

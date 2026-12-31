@@ -586,14 +586,16 @@ function _build_multi_emmeans_table(
 
     nlead = length(skel.lead_headers)
     hdrs = Any[skel.lead_headers...]
-    subh = Any[fill("", nlead)...]
+    subh = format === :columns ? nothing : Any[fill("", nlead)...]
+    spans = Pair{Any,UnitRange{Int}}[]
     for (dv_lbl, em) in labeled_ems
         pct = round(Int, 100 * em.level)
         if format === :columns
-            for (ci, c) in enumerate(columns)
-                push!(hdrs, ci == 1 ? dv_lbl : "")
-                push!(subh, _emmeans_col_header(c, pct))
+            start_c = length(hdrs) + 1
+            for c in columns
+                push!(hdrs, _emmeans_col_header(c, pct))
             end
+            push!(spans, dv_lbl => (start_c:length(hdrs)))
         else
             push!(hdrs, dv_lbl)
             push!(subh, _emmeans_format_label(format, pct))
@@ -628,6 +630,7 @@ function _build_multi_emmeans_table(
     return ReportTable(
         name, hdrs, rows;
         subheaders = subh,
+        spanners = isempty(spans) ? nothing : spans,
         align = isnothing(align) ? al : align,
         indent_rows = ind,
         caption = caption, label = label, note = note,

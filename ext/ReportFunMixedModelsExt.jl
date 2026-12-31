@@ -5,9 +5,17 @@ using ReportFun
 using ReportFun: OrderedDict, ReportStore, ReportTable
 using StatsAPI
 
-function _is_logit(m::MixedModels.MixedModel)::Bool
-    m isa MixedModels.GeneralizedLinearMixedModel || return false
-    return nameof(typeof(m.resp.link)) === :LogitLink
+function _exp_ratio_label(m::MixedModels.MixedModel)::Union{Symbol,Nothing}
+    m isa MixedModels.GeneralizedLinearMixedModel || return nothing
+    lnk = nameof(typeof(m.resp.link))
+    lnk === :LogitLink && return :OR
+    if lnk === :LogLink
+        dist = nameof(typeof(m.resp.d))
+        (dist === :Poisson || dist === :NegativeBinomial) && return :IRR
+        (dist === :Bernoulli || dist === :Binomial) && return :RR
+        return :RR
+    end
+    return nothing
 end
 
 function _glmm_confint_consistent(
@@ -40,7 +48,7 @@ function _term_entries(m::MixedModels.MixedModel, level::Real)
     ci_names = String.(collect(ci_tbl.coef))
     ci_lo, ci_hi = Float64.(collect(ci_tbl.lower)), Float64.(collect(ci_tbl.upper))
     use_ci = _glmm_confint_consistent(m, ci_lo, ci_hi, level)
-    logit = _is_logit(m)
+    exp_lbl = _exp_ratio_label(m)
     entries = Pair{String,OrderedDict{String,Any}}[]
     for (i, nm) in enumerate(names)
         j = use_ci ? findfirst(==(nm), ci_names) : nothing
@@ -59,11 +67,20 @@ function _term_entries(m::MixedModels.MixedModel, level::Real)
             raw["ci_low"] = lo
             raw["ci_high"] = hi
         end
-        if logit  # display transformation of the reported log-odds estimate and CI
-            raw["or"] = exp(b)
-            if use_ci && isfinite(lo) && isfinite(hi)
-                raw["or_ci_low"] = exp(lo)
-                raw["or_ci_high"] = exp(hi)
+        if !isnothing(exp_lbl)  # display transformation of reported log-scale estimate and CI
+            if exp_lbl === :OR
+                raw["or"] = exp(b)
+                if use_ci && isfinite(lo) && isfinite(hi)
+                    raw["or_ci_low"] = exp(lo)
+                    raw["or_ci_high"] = exp(hi)
+                end
+            else
+                raw["exp_label"] = string(exp_lbl)
+                raw["exp_b"] = exp(b)
+                if use_ci && isfinite(lo) && isfinite(hi)
+                    raw["exp_ci_low"] = exp(lo)
+                    raw["exp_ci_high"] = exp(hi)
+                end
             end
         end
         push!(entries, nm => raw)
@@ -73,10 +90,12 @@ end
 
 function ReportFun._model_table_spec(m::MixedModels.MixedModel, level::Real)
     terms = _term_entries(m, level)
+    exp_lbl = _exp_ratio_label(m)
     return (
         terms = terms,
         is_linear = false,
-        is_logit = _is_logit(m),
+        is_logit = exp_lbl === :OR,
+        exp_label = exp_lbl,
         stat_kind = :z,
         df = nothing,
         n_obs = Int(nobs(m)),

@@ -56,12 +56,34 @@ function _insert_thousands(int_str::AbstractString, sep::AbstractString)::String
     return String(take!(buf))
 end
 
-_thousands_sep(ctx::RenderContext) = ctx.cfg.thousands_sep ? (ctx.target === :latex ? "{,}" : ",") : ""
+function _thousands_sep(ctx::RenderContext)::String
+    ctx.cfg.thousands_sep || return ""
+    raw_sep = isnothing(ctx.cfg.thousands_mark) ? (ctx.cfg.decimal_mark == "," ? "." : ",") : ctx.cfg.thousands_mark
+    isempty(raw_sep) && return ""
+    if ctx.target === :latex
+        raw_sep == "," && return "{,}"
+        raw_sep == " " && return "\\,"
+    end
+    return raw_sep
+end
+
+function _decimal_sep(ctx::RenderContext)::String
+    dm = ctx.cfg.decimal_mark
+    return (ctx.target === :latex && dm == ",") ? "{,}" : dm
+end
 
 function _minus(ctx::RenderContext)::String
     ctx.target === :html && return "&minus;"
     (ctx.target === :markdown || ctx.target === :text) && return "−"
     return "-"
+end
+
+function _pm_op(ctx::RenderContext)::String
+    t = ctx.target
+    t === :latex && return "\\pm"
+    t === :typst && return "plus.minus"
+    t === :html && return "&plusmn;"
+    return "±"
 end
 
 function _nonfinite_token(ctx::RenderContext, x::Real)::String
@@ -81,6 +103,7 @@ function _format_float(
     leading_zero::Bool = true,
     signed::Bool = false,
     thousands_sep::AbstractString = "",
+    decimal_sep::AbstractString = ".",
     minus::AbstractString = "-",
 )::String
     digits = max(0, digits)
@@ -88,17 +111,18 @@ function _format_float(
     is_zero = all(c -> c == '0' || c == '.', raw)
     is_neg = x < 0 && !is_zero
 
+    dot_idx = findfirst(==('.'), raw)
+    int_part = isnothing(dot_idx) ? raw : raw[1:(dot_idx - 1)]
+    frac_part = isnothing(dot_idx) ? "" : raw[(dot_idx + 1):end]
     if !isempty(thousands_sep)
-        dot_idx = findfirst(==('.'), raw)
-        int_part = isnothing(dot_idx) ? raw : raw[1:(dot_idx - 1)]
-        frac_part = isnothing(dot_idx) ? "" : raw[dot_idx:end]
-        raw = _insert_thousands(int_part, thousands_sep) * frac_part
+        int_part = _insert_thousands(int_part, thousands_sep)
     end
-    if !leading_zero && startswith(raw, "0.")
-        raw = raw[2:end]
+    if !leading_zero && int_part == "0" && !isempty(frac_part)
+        int_part = ""
     end
+    body = isempty(frac_part) ? int_part : "$(int_part)$(decimal_sep)$(frac_part)"
     prefix = is_neg ? minus : (signed && x > 0 && !is_zero ? "+" : "")
-    return prefix * raw
+    return prefix * body
 end
 
 """
@@ -124,6 +148,7 @@ function fmt_num(
         leading_zero = bounded ? ctx.cfg.leading_zero_bounded : true,
         signed = signed || ctx.cfg.plus_sign,
         thousands_sep = (thousands && !bounded) ? _thousands_sep(ctx) : "",
+        decimal_sep = _decimal_sep(ctx),
         minus = _minus(ctx),
     )
 end
@@ -280,20 +305,62 @@ function sym_with_df(ctx::RenderContext, sym::Symbol, df)::String
     return "$(symbol_markup(sym, ctx.target))($(df_s))"
 end
 
-function _format_scientific_p(ctx::RenderContext, p::Float64, digits::Int)::String
-    exp10 = floor(Int, log10(p))
-    mant = p / (10.0^exp10)
+function _format_scientific(ctx::RenderContext, x::Float64, digits::Int)::String
+    exp10 = floor(Int, log10(abs(x)))
+    mant = abs(x) / (10.0^exp10)
     if round(mant; digits = digits) >= 10.0
         mant /= 10.0
         exp10 += 1
     end
-    m_str = _format_float(mant, digits)
+    m_str = _format_float(mant, digits; decimal_sep = _decimal_sep(ctx))
     t = ctx.target
     t === :latex && return "$(m_str) \\times 10^{$(exp10)}"
     t === :typst && return "$(m_str) times 10^($(exp10))"
     t === :html && return "$(m_str) &times; 10<sup>$(exp10)</sup>"
     t === :markdown && return "\$$(m_str) \\times 10^{$(exp10)}\$"
     return "$(m_str)e$(exp10)"
+end
+
+_format_scientific_p(ctx::RenderContext, p::Float64, digits::Int) = _format_scientific(ctx, p, digits)
+
+"""
+    fmt_bf(ctx::RenderContext, bf::Real; digits = ctx.cfg.es_digits, label = :bf01)
+        -> NamedTuple{(:op, :val, :cell, :clause)}
+
+Format a Bayes factor under the style's rules, applying scientific notation (when `bf_exact = true`)
+or threshold clamping (`> bf_scientific_above` / `< bf_scientific_below` when `bf_exact = false`)
+for extreme values.
+"""
+function fmt_bf(ctx::RenderContext, bf::Real; digits::Integer = ctx.cfg.es_digits, label::Symbol = :bf01)
+    cfg = ctx.cfg
+    bff = Float64(bf)
+    op, val = if !isfinite(bff)
+        ("=", _nonfinite_token(ctx, bff))
+    elseif bff <= 0.0
+        ("=", fmt_num(ctx, bff; digits = digits))
+    elseif cfg.bf_exact
+        if bff >= cfg.bf_scientific_above || bff < cfg.bf_scientific_below
+            ("=", _format_scientific(ctx, bff, cfg.bf_scientific_digits))
+        else
+            ("=", fmt_num(ctx, bff; digits = digits))
+        end
+    else
+        if bff > cfg.bf_scientific_above
+            (">", fmt_num(ctx, cfg.bf_scientific_above; digits = 0))
+        elseif bff < cfg.bf_scientific_below
+            d_lo = max(Int(digits), ceil(Int, -log10(cfg.bf_scientific_below)))
+            ("<", fmt_num(ctx, cfg.bf_scientific_below; digits = d_lo))
+        else
+            ("=", fmt_num(ctx, bff; digits = digits))
+        end
+    end
+    t = ctx.target
+    op_out = t === :html ? (op == "<" ? "&lt;" : (op == ">" ? "&gt;" : "=")) : op
+    sym = symbol_markup(label, t)
+    rel = is_math_target(ctx) ? "\$$(op) $(val)\$" : "$(op_out) $(val)"
+    cell_s = op == "=" ? cell(ctx, val) : rel
+    clause = is_math_target(ctx) ? "\$$(sym) $(op) $(val)\$" : "$(sym) $(op_out) $(val)"
+    return (op = op, val = val, cell = cell_s, clause = clause)
 end
 
 """
@@ -348,10 +415,12 @@ function _ci_sep_math(ctx::RenderContext)::String
 end
 
 """
-    fmt_ci(ctx, low, high; digits, bounded = false, signed = false, unit = "", prefix = true) -> String
+    fmt_ci(ctx, low, high; digits, bounded = false, signed = false, unit = "",
+           prefix = true, level = ctx.cfg.ci_level) -> String
 
 Render a confidence interval, e.g. `95\\% CI \$[1.99, 4.81]\$` (LaTeX) or `95% CI [1.99, 4.81]`.
 With `prefix = false` (or `ci_prefix = false` in the style) only the bracketed interval is returned.
+Unit placement follows `ctx.cfg.ci_unit_position` (`:inside`, `:outside`, or `:both`).
 """
 function fmt_ci(
     ctx::RenderContext,
@@ -362,20 +431,104 @@ function fmt_ci(
     signed::Bool = false,
     unit::AbstractString = "",
     prefix::Bool = true,
+    level::Real = ctx.cfg.ci_level,
 )::String
     cfg = ctx.cfg
     lo_s = fmt_num(ctx, low; digits = digits, bounded = bounded, signed = signed)
     hi_s = fmt_num(ctx, high; digits = digits, bounded = bounded, signed = signed)
     bL, bR = cfg.ci_brackets
+    pos = cfg.ci_unit_position
+    pos in (:inside, :outside, :both) ||
+        throw(ArgumentError("`ci_unit_position` must be :inside, :outside, or :both, got :$pos"))
+
     bracket = if is_math_target(ctx)
-        "\$$(bL)$(lo_s)$(_ci_sep_math(ctx))$(hi_s)$(unit_math(ctx, unit))$(bR)\$"
+        um = unit_math(ctx, unit)
+        sep = _ci_sep_math(ctx)
+        if pos === :outside
+            "\$$(bL)$(lo_s)$(sep)$(hi_s)$(bR)$(um)\$"
+        elseif pos === :both
+            "\$$(bL)$(lo_s)$(um)$(sep)$(hi_s)$(um)$(bR)\$"
+        else
+            "\$$(bL)$(lo_s)$(sep)$(hi_s)$(um)$(bR)\$"
+        end
     else
-        "$(bL)$(lo_s)$(cfg.ci_sep)$(hi_s)$(unit_text(ctx, unit))$(bR)"
+        ut = unit_text(ctx, unit)
+        if pos === :outside
+            "$(bL)$(lo_s)$(cfg.ci_sep)$(hi_s)$(bR)$(ut)"
+        elseif pos === :both
+            "$(bL)$(lo_s)$(ut)$(cfg.ci_sep)$(hi_s)$(ut)$(bR)"
+        else
+            "$(bL)$(lo_s)$(cfg.ci_sep)$(hi_s)$(ut)$(bR)"
+        end
     end
     (prefix && cfg.ci_prefix) || return bracket
-    pct = round(Int, 100 * cfg.ci_level)
-    return (ctx.target === :latex ? "$(pct)\\% CI " : "$(pct)% CI ") * bracket
+    pct = round(Int, 100 * Float64(level))
+    lbl = cfg.ci_label
+    pct_tok = ctx.target === :latex ? "$(pct)\\%" : "$(pct)%"
+    lbl_s = isempty(lbl) ? "" : (startswith(lbl, "-") ? lbl : " " * lbl)
+    return "$(pct_tok)$(lbl_s) " * bracket
 end
+
+"""
+    format_num(x::Real, style::AbstractReportStyle; kwargs...) -> String
+    format_num(x::Real; style = APA7(), target::Symbol = :text,
+               digits = nothing, bounded::Bool = false, signed::Bool = false,
+               thousands::Bool = true, unit::AbstractString = "") -> String
+
+Store-free number formatter using `style` and `target`.
+"""
+function format_num(
+    x::Real,
+    style::AbstractReportStyle;
+    target::Symbol = :text,
+    digits::Union{Integer,Nothing} = nothing,
+    bounded::Bool = false,
+    signed::Bool = false,
+    thousands::Bool = true,
+    unit::AbstractString = "",
+)::String
+    ctx = RenderContext(style, target)
+    dig = isnothing(digits) ? ctx.cfg.stat_digits : Int(digits)
+    s = fmt_num(ctx, x; digits = dig, bounded = bounded, signed = signed, thousands = thousands)
+    isempty(unit) && return cell(ctx, s)
+    if is_math_target(ctx)
+        if unit == "%" && cell(ctx, s) == s
+            return s * unit_text(ctx, unit)
+        end
+        return math_wrap(ctx, s * unit_math(ctx, unit))
+    end
+    return s * unit_text(ctx, unit)
+end
+
+format_num(x::Real; style::AbstractReportStyle = APA7(), kwargs...) = format_num(x, style; kwargs...)
+
+"""
+    format_ci(low::Real, high::Real, style::AbstractReportStyle; kwargs...) -> String
+    format_ci(low::Real, high::Real; style = APA7(), target::Symbol = :text,
+              digits = nothing, bounded::Bool = false, signed::Bool = false,
+              unit::AbstractString = "", prefix::Bool = true, level = nothing) -> String
+
+Store-free confidence-interval formatter using `style` and `target`.
+"""
+function format_ci(
+    low::Real,
+    high::Real,
+    style::AbstractReportStyle;
+    target::Symbol = :text,
+    digits::Union{Integer,Nothing} = nothing,
+    bounded::Bool = false,
+    signed::Bool = false,
+    unit::AbstractString = "",
+    prefix::Bool = true,
+    level::Union{Real,Nothing} = nothing,
+)::String
+    ctx = RenderContext(style, target)
+    dig = isnothing(digits) ? ctx.cfg.stat_digits : Int(digits)
+    lvl = isnothing(level) ? ctx.cfg.ci_level : Float64(level)
+    return fmt_ci(ctx, low, high; digits = dig, bounded = bounded, signed = signed, unit = unit, prefix = prefix, level = lvl)
+end
+
+format_ci(low::Real, high::Real; style::AbstractReportStyle = APA7(), kwargs...) = format_ci(low, high, style; kwargs...)
 
 """
     fmt_stars(ctx::RenderContext, p::Real; superscript::Bool = false) -> String
