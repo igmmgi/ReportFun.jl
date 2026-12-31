@@ -33,6 +33,8 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             @test Base.ispublic(ReportFun, :ReportStore) && !Base.isexported(ReportFun, :ReportStore)
             @test Base.ispublic(ReportFun, :export_latex) && !Base.isexported(ReportFun, :export_latex)
             @test Base.ispublic(ReportFun, :report_batch) && !Base.isexported(ReportFun, :report_batch)
+            @test Base.ispublic(ReportFun, :LatexTableOptions) && !Base.isexported(ReportFun, :LatexTableOptions)
+            @test Base.ispublic(ReportFun, :fmt_stars) && !Base.isexported(ReportFun, :fmt_stars)
         end
     end
 
@@ -717,5 +719,378 @@ pdf_text(path) = read(`pdftotext -layout $path -`, String)
             end
         end
         ReportFun.reset_session!()
+    end
+
+    @testset "Significance stars (1.2)" begin
+        apa = APA7()
+        @test format_p(0.0002, apa; target = :latex, stars = true) == "\$p < .001\$\$^{***}\$"
+        @test format_p(0.005, apa; target = :latex, bare = true, stars = true) == ".005\$^{**}\$"
+        @test format_p(0.03, apa; target = :typst, bare = true, stars = true) == ".030#super[\\*]"
+        @test format_p(0.03, apa; target = :markdown, bare = true, stars = true) == ".030^\\*^"
+        @test format_p(0.03, apa; target = :html, bare = true, stars = true) == ".030<sup>*</sup>"
+        @test format_p(0.25, apa; target = :text, bare = true, stars = true) == ".250"
+        @test format_p(0.0002, apa; target = :text, stars = :only) == "***"
+        @test format_p(0.005, apa; target = :markdown, stars = :only) == "\\*\\*"
+        @test format_p(0.03, apa; target = :typst, stars = :only) == "\\*"
+        @test format_p(0.25, apa; target = :latex, stars = :only) == ""
+
+        # Custom thresholds (including dagger) + sig_ns survive JSON round-trip
+        st_custom = APA7(
+            sig_thresholds = Pair{Float64,String}[0.001 => "***", 0.01 => "**", 0.05 => "*", 0.10 => "†"],
+            sig_ns = "ns",
+        )
+        @test format_p(0.07, st_custom; target = :latex, bare = true, stars = true) == ".070\$^{\\dagger}\$"
+        @test format_p(0.07, st_custom; target = :latex, stars = :only) == "\\textdagger{}"
+        @test format_p(0.40, st_custom; target = :text, stars = :only) == "ns"
+        mktempdir() do dir
+            jp = joinpath(dir, "stars_style.json")
+            s = ReportFun.ReportStore(jp; source = "s", style = st_custom)
+            report!(s, "a"; F = 10.0, df = (1, 20), p = 0.0004)
+            report!(s, "b"; F = 1.0, df = (1, 20), p = 0.40)
+            ReportFun.save!(s)
+            s2 = ReportFun.load_store(jp)
+            @test ReportFun.style_config(s2.style) == ReportFun.style_config(st_custom)
+            @test report(s2, "a.stars"; target = :text) == "***"
+            @test report(s2, "b.stars"; target = :text) == "ns"
+        end
+
+        # DataFrame tables: star_cols, p_stars = :attach and :column, note = :auto
+        df_p = DataFrame(Effect = ["A", "B", "C"], F = [12.3, 5.1, 0.4], p = [0.0004, 0.032, 0.54])
+        t_col = ReportTable("t_col", df_p; p_cols = [:p], p_stars = :column, note = :auto)
+        tex_col = render_table(t_col; target = :latex)
+        @test occursin("A & 12.30 & \$< .001\$ & ***", tex_col)
+        @test occursin("B & 5.10 & .032 & *", tex_col)
+        @test occursin("C & 0.40 & .540 & ", tex_col)
+        @test occursin("*\$p\$ \$<\$ .05, **\$p\$ \$<\$ .01, ***\$p\$ \$<\$ .001.", tex_col)
+
+        t_att = ReportTable("t_att", df_p; p_cols = [:p], p_stars = :attach, note = :auto)
+        @test occursin("\$< .001\$\$^{***}\$", render_table(t_att; target = :latex))
+        @test occursin(".032^\\*^", render_table(t_att; target = :markdown))
+        @test occursin(".032#super[\\*]", render_table(t_att; target = :typst))
+
+        t_star_only = ReportTable("t_star", df_p; star_cols = [:p], headers = ["Effect", :F, "Sig."])
+        @test occursin("A & 12.30 & ***", render_table(t_star_only; target = :latex))
+    end
+
+    @testset "Sphericity, Mauchly, Jackknife Fc, ANOVA sub-keys & t-test means (1.4 & 1.5)" begin
+        st = ReportFun.ReportStore()
+
+        # ANOVA: mse/ssn/ssd/n, eps_gg / eps_hf, show_eps, jackknife Fc, Mauchly
+        report!(st, "aov.gg"; F = 4.21, df = (1.52, 28.88), p = 0.031, etap2 = 0.181,
+                eps_gg = 0.76, mse = 1124.5, ssn = 9468.2, ssd = 32475.6, n = 20,
+                mauchly_w = 0.642, mauchly_p = 0.012)
+        @test report(st, "aov.gg"; target = :latex) ==
+              "\$F(1.52, 28.88) = 4.21\$, \$p = .031\$, \$\\eta_{p}^{2} = .181\$, \$\\varepsilon_{\\text{GG}} = .76\$"
+        @test report(st, "aov.gg.eps_gg"; target = :text) == ".76"
+        @test report(st, "aov.gg.mse"; target = :text) == "1,124.50"
+        @test report(st, "aov.gg.mse_str"; target = :latex) == "\$\\mathit{MSE} = 1{,}124.50\$"
+        @test report(st, "aov.gg.ssn"; target = :text) == "9,468.20"
+        @test report(st, "aov.gg.ssd"; target = :text) == "32,475.60"
+        @test report(st, "aov.gg.n"; target = :text) == "20"
+        @test report(st, "aov.gg.mauchly_w"; target = :text) == ".64"
+        @test report(st, "aov.gg.mauchly_str"; target = :latex) == "\$W = .64\$, \$p = .012\$"
+        @test report(st, "aov.gg.stars"; target = :text) == "*"
+
+        # HF epsilon = 1.00 with show_eps = :always vs :never
+        report!(st, "aov.hf_show"; F = 3.1, df = (2, 38), p = 0.056, eps_hf = 1.0, show_eps = :always)
+        report!(st, "aov.hf_hide"; F = 3.1, df = (1.6, 30.4), p = 0.068, eps_hf = 0.80, show_eps = :never)
+        @test occursin("\\varepsilon_{\\text{HF}} = 1.00", report(st, "aov.hf_show"; target = :latex))
+        @test !occursin("\\varepsilon", report(st, "aov.hf_hide"; target = :latex))
+        @test report(st, "aov.hf_hide.eps_hf"; target = :text) == ".80"
+
+        # Jackknife Fc
+        report!(st, "lrp.fc"; Fc = 8.45, df = (1, 19), p = 0.009)
+        report!(st, "lrp.jk"; F = 8.45, df = (1, 19), p = 0.009, jackknife = true)
+        @test report(st, "lrp.fc"; target = :latex) == "\$F_{c}(1, 19) = 8.45\$, \$p = .009\$"
+        @test report(st, "lrp.fc"; target = :markdown) == "*F*~c~(1, 19) = 8.45, *p* = .009"
+        @test report(st, "lrp.fc.Fc"; target = :text) == "8.45"
+        @test report(st, "lrp.jk"; target = :latex) == report(st, "lrp.fc"; target = :latex)
+
+        # Standalone Mauchly's test (bounded W drops leading zero in APA, keeps in Lancet)
+        report!(st, "sph.time"; mauchly_w = 0.642, p = 0.012)
+        @test report(st, "sph.time"; target = :latex) == "\$W = .64\$, \$p = .012\$"
+        @test report(st, "sph.time"; style = Lancet(), target = :text) == "W = 0.64, P = 0.012"
+        @test report(st, "sph.time.stars"; target = :text) == "*"
+
+        # AnovaFun 3-level within-subject ANOVA + sphericity_check attachment
+        rng = MersenneTwister(123)
+        rows3 = NamedTuple[]
+        for s in 1:18, a in ("A1", "A2", "A3"), b in ("B1", "B2")
+            val = 500 + (a == "A2" ? 15 : (a == "A3" ? 45 : 0)) + (b == "B2" ? 25 : 0) +
+                  (a == "A3" ? 2.5 * s : 0.3 * s) + randn(rng) * 20
+            push!(rows3, (id = s, A = a, B = b, RT = val))
+        end
+        df3 = DataFrame(rows3)
+        aov3 = anova(df3, :RT, :id; within = [:A, :B], correction = :GG)
+        sph3 = sphericity_check(aov3)
+        aov3 |> report!(st, "aov3"; epsilon_type = :GG, sphericity = sph3)
+        @test haskey(st, "aov3.a.mse") && haskey(st, "aov3.a.ssn") && haskey(st, "aov3.a.ssd") && haskey(st, "aov3.a.n")
+        @test report(st, "aov3.a.n") == "18"
+        @test haskey(st, "aov3.a.mauchly_w") && haskey(st, "aov3.a.mauchly_str")
+        @test occursin("\\varepsilon_{\\text{GG}}", report(st, "aov3.a"; target = :latex))
+
+        # Two-group means on t-tests (direct, AnovaFun.paired_ttest, HypothesisTests)
+        report!(st, "tt.grp"; t = -4.21, df = 29, p = 0.0002, dz = -0.77,
+                means = (500.2, 548.7), sds = (42.1, 48.3), unit = "ms", digits = 0)
+        @test report(st, "tt.grp.means_str"; target = :text) == "500 vs. 549 ms"
+        @test report(st, "tt.grp.means_str"; target = :latex) == "500 vs. \$549\\,\\text{ms}\$"
+        @test report(st, "tt.grp.m1_sd1_str"; target = :text) == "M = 500 ms, SD = 42 ms"
+        @test report(st, "tt.grp.m2_sd2_str"; target = :text) == "M = 549 ms, SD = 48 ms"
+        @test report(st, "tt.grp.stars"; target = :text) == "***"
+
+        x1 = df3.RT[df3.B .== "B1"]
+        x2 = df3.RT[df3.B .== "B2"]
+        paired_ttest(x1, x2) |> report!(st, "tt.af"; means = (sum(x1) / length(x1), sum(x2) / length(x2)), unit = "ms", digits = 1)
+        @test occursin(" vs. ", report(st, "tt.af.means_str"; target = :text))
+        @test endswith(report(st, "tt.af.means_str"; target = :text), " ms")
+
+        EqualVarianceTTest(x1, x2) |> report!(st, "tt.ht"; means = (510.0, 535.0), means_sep = " vs ", digits = 0)
+        @test report(st, "tt.ht.means_str"; target = :latex) == "510 vs 535"
+    end
+
+    @testset "LaTeX table layout options & siunitx :S alignment (1.3)" begin
+        tbl = ReportTable(
+            "layout_tbl",
+            ["Effect", :F, :p, :etap2],
+            [
+                ["Condition", 54.72, ReportFun._num_cell(0.0002; is_p = true), ReportFun._num_cell(0.543; digits = 3, bounded = true)],
+                ["Negative", -6.11, ReportFun._num_cell(0.032; is_p = true, attach_stars = true), nothing],
+            ];
+            align = [:l, :S, :S, :S],
+            caption = "Layout test",
+            label = "tbl:layout",
+            note = "Test note.",
+        )
+
+        # Default floating + siunitx S column formatting
+        tex_si = render_table(tbl; target = :latex)
+        @test occursin("\\begin{tabular}{@{}lSSS@{}}", tex_si)
+        @test occursin("Condition & 54.72 & < .001 & .543", tex_si)
+        @test occursin("Negative & -6.11 & {.032\$^{*}\$} & \\multicolumn{1}{c}{---}", tex_si)
+        @test occursin("---:", render_table(tbl; target = :markdown))
+        @test occursin("right)", render_table(tbl; target = :typst))
+
+        # floating = false vs only_contents = true
+        tex_nf = render_table(tbl; floating = false)
+        @test startswith(tex_nf, "\\begin{tabular}") && !occursin("\\begin{table}", tex_nf)
+        tex_oc = render_table(tbl; only_contents = true)
+        @test startswith(tex_oc, "\\toprule") && endswith(tex_oc, "\\bottomrule") && !occursin("\\begin{tabular}", tex_oc)
+
+        # two_column, landscape, placement, font_size = nothing
+        tex_2c = render_table(tbl; two_column = true, placement = "t", font_size = "small")
+        @test occursin("\\begin{table*}[t]", tex_2c) && occursin("\\end{table*}", tex_2c) && occursin("\\small", tex_2c)
+        tex_ls = render_table(tbl; landscape = true, two_column = true, placement = "", font_size = nothing)
+        @test occursin("\\begin{sidewaystable*}", tex_ls) && !occursin("\\footnotesize\n    \\begin{tabular}", tex_ls)
+
+        # longtable (+ landscape)
+        tex_lt = render_table(tbl; environment = :longtable, landscape = true)
+        @test occursin("\\begin{landscape}", tex_lt) && occursin("\\begin{longtable}{@{}lSSS@{}}", tex_lt)
+        @test occursin("\\endfirsthead", tex_lt) && occursin("\\endhead", tex_lt) && occursin("\\endlastfoot", tex_lt)
+        @test !occursin("\\begin{table}", tex_lt)
+
+        # LatexTableOptions JSON round-trip (non-default stored; default omitted)
+        mktempdir() do dir
+            jp = joinpath(dir, "lopts.json")
+            st = ReportFun.ReportStore(jp; source = "lopts")
+            t_lt = ReportTable("lt", ["A", "B"], [["x", 1.23]]; environment = :longtable, font_size = "small")
+            t_def = ReportTable("def", ["A", "B"], [["x", 1.23]])
+            report!(st, t_lt)
+            report!(st, t_def)
+            ReportFun.save!(st)
+
+            raw_json = JSON.parse(read(jp, String))
+            @test haskey(raw_json["tables"]["lt"], "latex_options")
+            @test !haskey(raw_json["tables"]["def"], "latex_options")
+
+            s2 = ReportFun.load_store(jp)
+            @test s2.tables["lt"].latex_options.environment === :longtable
+            @test s2.tables["lt"].latex_options.font_size == "small"
+            @test s2.tables["def"].latex_options == ReportFun.LatexTableOptions()
+
+            # End-to-end pdflatex compilation of siunitx, longtable, sidewaystable, table*, floating=false, only_contents=true
+            if HAS_PDFLATEX
+                tex_doc = """
+                \\documentclass{article}
+                \\usepackage{amsmath,booktabs,threeparttable,longtable,siunitx,rotating,pdflscape}
+                \\begin{document}
+                $(render_table(tbl; target = :latex))
+
+                $(render_table(tbl; target = :latex, two_column = true))
+
+                $(render_table(tbl; target = :latex, landscape = true))
+
+                $(render_table(tbl; target = :latex, environment = :longtable))
+
+                \\begin{center}
+                $(render_table(tbl; target = :latex, floating = false))
+                \\end{center}
+
+                \\begin{tabular}{@{}lSSS@{}}
+                $(render_table(tbl; target = :latex, only_contents = true))
+                \\end{tabular}
+                \\end{document}
+                """
+                write(joinpath(dir, "layouts.tex"), tex_doc)
+                run(pipeline(Cmd(`pdflatex -interaction=nonstopmode -halt-on-error layouts.tex`; dir = dir); stdout = devnull))
+                @test isfile(joinpath(dir, "layouts.pdf"))
+            end
+        end
+    end
+
+    @testset "One-liner model & ANOVA ReportTable builders (1.1)" begin
+        rng = MersenneTwister(99)
+        rows = NamedTuple[]
+        for s in 1:18
+            sb = 15.0 * randn(rng)
+            for (ia, a) in enumerate(("A1", "A2", "A3")), (ib, b) in enumerate(("B1", "B2"))
+                rt = 500 + 20 * (ia - 1) + 30 * (ib - 1) + sb + (ia == 3 ? 3.0 * s : 0.0) + 18 * randn(rng)
+                er = 5 + 3 * (ia - 1) + 4 * (ib - 1) + 0.1 * sb + 2 * randn(rng)
+                resp = rand(rng) < 1.0 / (1.0 + exp(-(0.8 - 0.9 * (ib == 2) + 0.5 * (ia == 3) + 0.02 * sb)))
+                push!(rows, (id = s, A = a, B = b, RT = rt, ER = er, resp = resp))
+            end
+        end
+        df = DataFrame(rows)
+        df2x2 = filter(r -> r.A != "A3", df)
+
+        aov_2x2 = anova(df2x2, :RT, :id; within = [:A, :B])
+        aov_rt = anova(df, :RT, :id; within = [:A, :B], correction = :GG)
+        aov_er = anova(df, :ER, :id; within = [:A, :B], correction = :GG)
+
+        # Uniform 2×2 ANOVA puts F(1, 17) in header; restyling APA7 → Nature changes eta2 digits & leading zeros
+        t_2x2 = ReportTable("aov2x2", aov_2x2; effect_map = Dict("A" => "Factor A", "B" => "Factor B", "A × B" => "A × B"))
+        tex_apa = render_table(t_2x2; style = APA7(), target = :latex)
+        tex_nat = render_table(t_2x2; style = Nature(), target = :latex)
+        @test occursin("\$F(1, 17)\$", tex_apa) && occursin("Factor A", tex_apa) && occursin("Effect sizes are partial", tex_apa)
+        @test occursin("0.", tex_nat) # Nature uses leading zeros on bounded quantities
+
+        # 3-level GG-corrected ANOVA uses df column + auto epsilon column + stars
+        t_gg = ReportTable("aov_gg", aov_rt; epsilon_type = :GG, include_stars = :column, include_mse = true)
+        tex_gg = render_table(t_gg; target = :latex)
+        @test occursin("\$\\mathit{df}\$", tex_gg) && occursin("\$\\mathit{MSE}\$", tex_gg)
+        @test occursin("\$\\varepsilon_{\\text{GG}}\$", tex_gg)
+        @test occursin("Greenhouse--Geisser sphericity corrections", tex_gg)
+
+        # Linked report!(...; table = ...) with separate slug map vs display map & attached stars
+        st = ReportFun.ReportStore()
+        aov_2x2 |> report!(
+            st, "rt";
+            effect_map = Dict("A" => "a_eff", "B" => "b_eff", "A × B" => "ab_eff"),
+            table = "rt_anova",
+            table_kwargs = (; effect_map = Dict("A" => "Factor A"), include_stars = :attach, caption = "RT ANOVA"),
+        )
+        @test haskey(st, "rt.a_eff.F") && haskey(st.tables, "rt_anova")
+        tex_linked = render_table(st, "rt_anova"; target = :latex)
+        @test occursin("Factor A", tex_linked) && occursin("RT ANOVA", tex_linked)
+
+        # Stacked multi-ANOVA
+        t_multi_aov = ReportTable("both_aov", ["Reaction Time" => aov_rt, "Error Rate" => aov_er]; df_mode = :split)
+        tex_ma = render_table(t_multi_aov; target = :latex)
+        @test occursin("\\textit{Reaction Time}", tex_ma) && occursin("\\textit{Error Rate}", tex_ma)
+        @test occursin("\\mathit{df}_{1}", tex_ma) && occursin("\\mathit{df}_{2}", tex_ma)
+
+        # EmmeansResult: single DV (factor splitting, grouped multi-effect) + multi-DV side-by-side
+        em_rt = emmeans(aov_rt)
+        em_er = emmeans(aov_er)
+        t_em1 = ReportTable("em1", em_rt; effect = "A × B", digits = 1, format = :columns, columns = [:M, :SD, :CI])
+        tex_em1 = render_table(t_em1; target = :latex)
+        @test occursin("A & \\multicolumn{1}{c}{B}", tex_em1) && occursin("95\\% CI", tex_em1)
+        @test !occursin("Grand Mean", tex_em1)
+
+        t_em_all = ReportTable("em_all", em_rt; format = :m_ci, digits = 1)
+        @test occursin("\\textit{A}", render_table(t_em_all; target = :latex))
+
+        t_em_multi = ReportTable("means_both", ["RT (ms)" => em_rt, "Error (%)" => em_er]; effect = "A × B", digits = [0, 1], format = :m_sd)
+        tex_em_m = render_table(t_em_multi; target = :latex)
+        @test occursin("RT (ms)", tex_em_m) && occursin("Error (\\%)", tex_em_m)
+        @test occursin("\$M\$ (\$\\mathit{SD}\$)", tex_em_m)
+        t_em_vec = ReportTable([em_rt, em_er]; effect = "B", digits = 1)
+        @test occursin("RT", render_table(t_em_vec; target = :markdown)) && occursin("ER", render_table(t_em_vec; target = :markdown))
+
+        # PairwiseResult table (auto-grouped by Context)
+        pw = pairwise(em_rt; simple = :B)
+        t_pw = ReportTable("pw_tbl", pw; digits = 1, unit = "ms", include_stars = :attach)
+        tex_pw = render_table(t_pw; target = :latex)
+        @test occursin("Estimate (ms)", tex_pw) && occursin("\\textit{A = A1}", tex_pw) && occursin("\\textit{A = A3}", tex_pw)
+
+        # GLM & MixedModels single + multi-model tables & report!(...; table = ...)
+        lm1 = lm(@formula(RT ~ 1 + B), df)
+        lm2 = lm(@formula(RT ~ 1 + A + B), df)
+        glm_fit = glm(@formula(resp ~ 1 + A + B), df, Bernoulli(), LogitLink())
+        lmm_fit = fit(MixedModel, @formula(RT ~ 1 + A + B + (1 | id)), df; progress = false)
+
+        t_lm = ReportTable("lm_tbl", lm2; include_stars = :column, coef_map = Dict("(Intercept)" => "Intercept"))
+        tex_lm = render_table(t_lm; target = :latex)
+        @test occursin("Intercept", tex_lm) && occursin("\$R^{2}\$", tex_lm) && occursin("\$t(", tex_lm)
+
+        t_glm = ReportTable("glm_tbl", glm_fit)
+        tex_glm = render_table(t_glm; target = :latex)
+        @test occursin("\$\\text{OR}\$", tex_glm) && occursin("OR 95\\% CI", tex_glm)
+
+        t_lmm = ReportTable("lmm_tbl", lmm_fit; include_stars = :attach)
+        @test occursin("\$z\$", render_table(t_lmm; target = :latex))
+
+        # Multi-model comparison mixing OLS (GLM) + LMM (MixedModels)
+        t_cmp = ReportTable("models_cmp", ["OLS (B)" => lm1, "OLS (A+B)" => lm2, "LMM" => lmm_fit]; include_stars = :attach)
+        tex_cmp = render_table(t_cmp; target = :latex)
+        @test occursin("OLS (B)", tex_cmp) && occursin("LMM", tex_cmp)
+        @test occursin("\\textit{Model fit}", tex_cmp) && occursin("\\multicolumn{1}{c}{---}", tex_cmp)
+        @test occursin("AIC", tex_cmp)
+
+        # report!(...; table = true) on GLM, MixedModels, EmmeansResult, PairwiseResult
+        lm2 |> report!(st, "ols"; table = true)
+        lmm_fit |> report!(st, "lmm"; table = "lmm_t")
+        em_rt |> report!(st, "em"; table = true)
+        pw |> report!(st, "pw"; table = true)
+        @test all(k -> haskey(st.tables, k), ("ols", "lmm_t", "em", "pw"))
+
+        # Lossless JSON round-trip + end-to-end pdflatex & Typst compilation of generated tables
+        mktempdir() do dir
+            jp = joinpath(dir, "models.json")
+            st2 = ReportFun.ReportStore(jp; source = "models")
+            for tbl_obj in (t_2x2, t_gg, t_multi_aov, t_em_multi, t_pw, t_lm, t_glm, t_cmp)
+                report!(st2, tbl_obj)
+            end
+            ReportFun.save!(st2)
+            s_loaded = ReportFun.load_store(jp)
+            for tname in ("aov2x2", "aov_gg", "both_aov", "means_both", "pw_tbl", "lm_tbl", "glm_tbl", "models_cmp")
+                @test render_table(s_loaded, tname; target = :latex) == render_table(st2, tname; target = :latex)
+                @test render_table(s_loaded, tname; target = :typst) == render_table(st2, tname; target = :typst)
+                @test render_table(s_loaded, tname; target = :markdown) == render_table(st2, tname; target = :markdown)
+            end
+
+            if HAS_PDFLATEX
+                ReportFun.export_latex(s_loaded, joinpath(dir, "stats.tex"))
+                write(joinpath(dir, "all_tables.tex"), """
+                \\documentclass{article}
+                \\usepackage{amsmath,booktabs,threeparttable}
+                \\input{stats}
+                \\begin{document}
+                \\rep{table:aov2x2}
+                \\rep{table:aov_gg}
+                \\rep{table:both_aov}
+                \\rep{table:means_both}
+                \\rep{table:pw_tbl}
+                \\rep{table:lm_tbl}
+                \\rep{table:glm_tbl}
+                \\rep{table:models_cmp}
+                \\end{document}
+                """)
+                run(pipeline(Cmd(`pdflatex -interaction=nonstopmode -halt-on-error all_tables.tex`; dir = dir); stdout = devnull))
+                @test isfile(joinpath(dir, "all_tables.pdf"))
+            end
+
+            if HAS_QUARTO
+                ReportFun.export_typst(s_loaded, joinpath(dir, "rep.typ"))
+                write(joinpath(dir, "all_tables.typ"), """
+                #import "rep.typ": rep-table
+                #rep-table("aov2x2")
+                #rep-table("aov_gg")
+                #rep-table("means_both")
+                #rep-table("models_cmp")
+                """)
+                run(pipeline(Cmd(`quarto typst compile all_tables.typ all_tables.pdf`; dir = dir); stdout = devnull))
+                @test isfile(joinpath(dir, "all_tables.pdf"))
+            end
+        end
     end
 end

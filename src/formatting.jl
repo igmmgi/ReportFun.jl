@@ -378,11 +378,55 @@ function fmt_ci(
 end
 
 """
+    fmt_stars(ctx::RenderContext, p::Real; superscript::Bool = false) -> String
+
+Format significance stars for a `p`-value according to `ctx.cfg.sig_thresholds`
+(default: `< .001` → `"***"`, `< .01` → `"**"`, `< .05` → `"*"`, otherwise `ctx.cfg.sig_ns`).
+With `superscript = false` (default), returns target-escaped plain stars suitable for a dedicated
+significance column; with `superscript = true`, formats stars as superscripts for attaching
+directly to numeric cells (e.g. `\$^{*}\$`, `#super[\\*]`, `^\\*^`, `<sup>*</sup>`).
+"""
+function fmt_stars(ctx::RenderContext, p::Real; superscript::Bool = false)::String
+    pf = Float64(p)
+    isfinite(pf) || return ""
+    pf = clamp(pf, 0.0, 1.0)
+    sym = ctx.cfg.sig_ns
+    for (thr, label) in sort(ctx.cfg.sig_thresholds; by = first)
+        if pf < thr
+            sym = label
+            break
+        end
+    end
+    isempty(sym) && return ""
+    t = ctx.target
+    if !superscript
+        return escape_text(ctx, sym)
+    end
+    if t === :latex
+        if all(c -> c == '*' || c == '†' || c == '‡', sym)
+            inner = replace(sym, "†" => "\\dagger", "‡" => "\\ddagger")
+            return "\$^{$(inner)}\$"
+        end
+        return "\\textsuperscript{$(escape_text(ctx, sym))}"
+    elseif t === :typst
+        return "#super[$(escape_text(ctx, sym))]"
+    elseif t === :markdown
+        return "^$(escape_text(ctx, sym))^"
+    elseif t === :html
+        return "<sup>$(escape_text(ctx, sym))</sup>"
+    else
+        return sym
+    end
+end
+
+"""
     format_p(p::Real, style::AbstractReportStyle = APA7(); target::Symbol = :text, bare::Bool = false,
-             label::Symbol = :p) -> String
+             label::Symbol = :p, stars::Union{Bool,Symbol} = false) -> String
 
 Format a single `p`-value (clause such as `p = .012`, or the table-cell form when `bare = true`).
 `label` changes the symbol, e.g. `format_p(0.0004; label = :p_min)` gives `p_min < .001`.
+Pass `stars = true` to append superscript significance stars, or `stars = :only` to return only
+the plain significance stars (`"***"`, `"**"`, `"*"`, or `sig_ns`).
 """
 function format_p(
     p::Real,
@@ -390,9 +434,19 @@ function format_p(
     target::Symbol = :text,
     bare::Bool = false,
     label::Symbol = :p,
+    stars::Union{Bool,Symbol} = false,
 )::String
-    parts = fmt_p(RenderContext(style, target), p; label = label)
-    return bare ? parts.cell : parts.clause
+    ctx = RenderContext(style, target)
+    stars === :only && return fmt_stars(ctx, p; superscript = false)
+    parts = fmt_p(ctx, p; label = label)
+    base = bare ? parts.cell : parts.clause
+    if stars === true || stars === :attach
+        return base * fmt_stars(ctx, p; superscript = true)
+    elseif stars === false
+        return base
+    else
+        throw(ArgumentError("Unsupported `stars` option $(repr(stars)). Expected `false`, `true`, `:attach`, or `:only`."))
+    end
 end
 
 # ── Plain-text escaping & Unicode typography across targets ─────────────────────────────
@@ -424,6 +478,8 @@ const _LATEX_UNICODE_MAP = Dict{Char,String}(
     '·' => "\$\\cdot\$",
     '°' => "\$^{\\circ}\$",
     '′' => "\$'\$",
+    '†' => "\\textdagger{}",
+    '‡' => "\\textdaggerdbl{}",
     '²' => "\$^{2}\$",
     '³' => "\$^{3}\$",
     'α' => "\$\\alpha\$",

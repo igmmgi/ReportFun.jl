@@ -415,7 +415,8 @@ end
 function _record_anova!(
     store::ReportStore,
     key::AbstractString;
-    F::Real,
+    F::Union{Real,Nothing} = nothing,
+    Fc::Union{Real,Nothing} = nothing,
     p::Real,
     df = nothing,
     df1::Union{Real,Nothing} = nothing,
@@ -425,8 +426,24 @@ function _record_anova!(
     eta2::Union{Real,Nothing} = nothing,
     omega2::Union{Real,Nothing} = nothing,
     epsilon::Union{Real,Nothing} = nothing,
+    eps_gg::Union{Real,Nothing} = nothing,
+    eps_hf::Union{Real,Nothing} = nothing,
+    epsilon_type::Symbol = :generic,
+    show_eps::Symbol = :auto,
+    mauchly_w::Union{Real,Nothing} = nothing,
+    mauchly_p::Union{Real,Nothing} = nothing,
+    mse::Union{Real,Nothing} = nothing,
+    ssn::Union{Real,Nothing} = nothing,
+    ssd::Union{Real,Nothing} = nothing,
+    n::Union{Integer,Nothing} = nothing,
+    jackknife::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
+    xor(isnothing(F), isnothing(Fc)) ||
+        throw(ArgumentError("ANOVA report (key '$key') requires exactly one of `F` or `Fc`"))
+    f_val = Float64(something(F, Fc))
+    jk = jackknife || !isnothing(Fc)
+
     d1, d2 = if !isnothing(df)
         length(df) == 2 || throw(ArgumentError("ANOVA `df` must have 2 elements (df1, df2) (key '$key')"))
         (df[1], df[2])
@@ -435,8 +452,43 @@ function _record_anova!(
     else
         throw(ArgumentError("ANOVA report (key '$key') requires `df = (df1, df2)` or `df1` and `df2`"))
     end
-    raw = _raw(; dfn = Float64(d1), dfd = Float64(d2), F = Float64(F), p = Float64(p), etap2, etag2, eta2, omega2, epsilon)
-    return _put_entry!(store, key, ReportEntry(:anova, raw; meta = _meta(; digits)))
+
+    eps_provided = count(!isnothing, (epsilon, eps_gg, eps_hf))
+    eps_provided <= 1 || throw(ArgumentError("Provide at most one of `epsilon`, `eps_gg`, or `eps_hf` (key '$key')"))
+    eps_val, eps_t = if !isnothing(eps_gg)
+        (eps_gg, :GG)
+    elseif !isnothing(eps_hf)
+        (eps_hf, :HF)
+    else
+        (epsilon, epsilon_type)
+    end
+    eps_t in (:generic, :GG, :HF) ||
+        throw(ArgumentError("`epsilon_type` must be :generic, :GG, or :HF, got :$eps_t"))
+    show_eps in (:auto, :always, :never) ||
+        throw(ArgumentError("`show_eps` must be :auto, :always, or :never, got :$show_eps"))
+
+    raw = _raw(;
+        dfn = Float64(d1), dfd = Float64(d2), F = f_val, p = Float64(p),
+        etap2, etag2, eta2, omega2, epsilon = eps_val,
+        mauchly_w, mauchly_p, mse, ssn, ssd, n_id = n,
+    )
+    meta = _meta(;
+        digits,
+        jackknife = jk ? true : nothing,
+        epsilon_type = eps_t === :generic ? nothing : eps_t,
+        show_eps = show_eps === :auto ? nothing : show_eps,
+    )
+    return _put_entry!(store, key, ReportEntry(:anova, raw; meta = meta))
+end
+
+function _record_mauchly!(
+    store::ReportStore,
+    key::AbstractString;
+    mauchly_w::Real,
+    p::Real,
+    digits::Union{Integer,Nothing} = nothing,
+)
+    return _put_entry!(store, key, ReportEntry(:mauchly, _raw(; W = Float64(mauchly_w), p = Float64(p)); meta = _meta(; digits)))
 end
 
 function _record_ttest!(
@@ -451,6 +503,13 @@ function _record_ttest!(
     diff::Union{Real,Nothing} = nothing,
     se::Union{Real,Nothing} = nothing,
     ci::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    means::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    m1::Union{Real,Nothing} = nothing,
+    m2::Union{Real,Nothing} = nothing,
+    sds::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    sd1::Union{Real,Nothing} = nothing,
+    sd2::Union{Real,Nothing} = nothing,
+    means_sep::AbstractString = " vs. ",
     bf01::Union{Real,Nothing} = nothing,
     bf10::Union{Real,Nothing} = nothing,
     show_bf::Bool = false,
@@ -459,9 +518,18 @@ function _record_ttest!(
     signed::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
 )
-    raw = _raw(; df = Float64(df), t = Float64(t), p = Float64(p), dz, d, g, diff, se, bf01, bf10)
+    if !isnothing(means)
+        length(means) == 2 || throw(ArgumentError("`means` must have 2 elements (m1, m2) (key '$key')"))
+        m1, m2 = something(m1, means[1]), something(m2, means[2])
+    end
+    if !isnothing(sds)
+        length(sds) == 2 || throw(ArgumentError("`sds` must have 2 elements (sd1, sd2) (key '$key')"))
+        sd1, sd2 = something(sd1, sds[1]), something(sd2, sds[2])
+    end
+    raw = _raw(; df = Float64(df), t = Float64(t), p = Float64(p), dz, d, g, diff, se, m1, m2, sd1, sd2, bf01, bf10)
     _ci_raw!(raw, ci)
-    return _put_entry!(store, key, ReportEntry(:ttest, raw; meta = _meta(; unit = String(unit), signed, digits, show_bf, orientation)))
+    m_sep = means_sep == " vs. " ? nothing : String(means_sep)
+    return _put_entry!(store, key, ReportEntry(:ttest, raw; meta = _meta(; unit = String(unit), signed, digits, show_bf, orientation, means_sep = m_sep)))
 end
 
 function _record_regression!(
@@ -564,10 +632,11 @@ end
 
 # ── Keyword & NamedTuple inference ──────────────────────────────────────────────────────
 
-const _STAT_KWARG_KEYS = Set{Symbol}([:F, :b, :t, :r, :rho, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :stat, :p])
+const _STAT_KWARG_KEYS = Set{Symbol}([:F, :Fc, :b, :t, :r, :rho, :mean, :median, :count, :range, :low, :bf01, :bf10, :chisq, :mauchly_w, :stat, :p])
+const _STAT_META_KWARGS = Set{Symbol}([:p, :df, :ci, :es, :es_name, :extra, :unit, :signed, :digits])
 const _ES_SYMBOLS = Set{Symbol}([:etap2, :etag2, :eta2, :omega2, :epsilon2, :dz, :d, :g])
 
-_has_stat_kwarg(kwargs) = any(k -> (k in _STAT_KWARG_KEYS || haskey(SYMBOLS, k)), keys(kwargs))
+_has_stat_kwarg(kwargs) = any(k -> (k in _STAT_KWARG_KEYS || (haskey(SYMBOLS, k) && !(k in _STAT_META_KWARGS))), keys(kwargs))
 
 function _record_symbol_stat!(store::ReportStore, key::AbstractString, kwargs)
     ks = collect(Symbol, keys(kwargs))
@@ -580,7 +649,7 @@ function _record_symbol_stat!(store::ReportStore, key::AbstractString, kwargs)
             throw(ArgumentError("Use either `$(pk) = ...` or `p = ..., label = ...`, not both (key '$key')"))
         return _record_scalar!(store, key, kwargs[pk]; is_p = true, is_int = false, p_label = lbl)
     end
-    sym_keys = [k for k in ks if haskey(SYMBOLS, k) && k !== :p]
+    sym_keys = [k for k in ks if haskey(SYMBOLS, k) && !(k in _STAT_META_KWARGS)]
     if isempty(sym_keys) && :p in ks
         throw(ArgumentError("Unexpected keyword(s) alongside standalone `p`: $(filter(!=(:p), ks)) (key '$key')"))
     end
@@ -618,7 +687,7 @@ end
 
 function _report_kwargs!(store::ReportStore, key::AbstractString, kwargs)
     ks = keys(kwargs)
-    :F in ks                    && return _record_anova!(store, key; kwargs...)
+    (:F in ks || :Fc in ks)     && return _record_anova!(store, key; kwargs...)
     :b in ks                    && return _record_regression!(store, key; kwargs...)
     :t in ks                    && return _record_ttest!(store, key; kwargs...)
     (:r in ks || :rho in ks)    && return _record_correlation!(store, key; kwargs...)
@@ -627,18 +696,23 @@ function _report_kwargs!(store::ReportStore, key::AbstractString, kwargs)
     (:range in ks || :low in ks) && return _record_range!(store, key; kwargs...)
     (:bf01 in ks || :bf10 in ks) && return _record_bf!(store, key; kwargs...)
     :chisq in ks                && return _record_chisq!(store, key; kwargs...)
+    :mauchly_w in ks            && return _record_mauchly!(store, key; kwargs...)
     :stat in ks                 && return _record_stat!(store, key; kwargs...)
     return _record_symbol_stat!(store, key, kwargs)
 end
 
 function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedTuple; sign_from_t::Bool = true, kwargs...)
-    if hasproperty(nt, :F) && hasproperty(nt, :p)
+    if (hasproperty(nt, :F) || hasproperty(nt, :Fc)) && hasproperty(nt, :p)
         _record_anova!(
             store, key;
-            F = nt.F, df = _field(nt, :df), df1 = _field(nt, :df1, :dfn, :DFn), df2 = _field(nt, :df2, :dfd, :DFd), p = nt.p,
+            F = _field(nt, :F), Fc = _field(nt, :Fc),
+            df = _field(nt, :df), df1 = _field(nt, :df1, :dfn, :DFn), df2 = _field(nt, :df2, :dfd, :DFd), p = nt.p,
             etap2 = _field(nt, :etap2, :η²ₚ), etag2 = _field(nt, :etag2, :η²G),
             eta2 = _field(nt, :eta2, :η²), omega2 = _field(nt, :omega2, :ω²),
-            epsilon = _field(nt, :epsilon, :ε), kwargs...,
+            epsilon = _field(nt, :epsilon, :ε), eps_gg = _field(nt, :eps_gg), eps_hf = _field(nt, :eps_hf),
+            mauchly_w = _field(nt, :mauchly_w), mauchly_p = _field(nt, :mauchly_p),
+            mse = _field(nt, :mse, :MSE), ssn = _field(nt, :ssn, :SSn), ssd = _field(nt, :ssd, :SSd),
+            n = _field(nt, :n, :n_id), kwargs...,
         )
     elseif hasproperty(nt, :b) || hasproperty(nt, :log_or) ||
            (hasproperty(nt, :Estimate) && (hasproperty(nt, :SE) || hasproperty(nt, :se)) &&
@@ -665,9 +739,13 @@ function _report_namedtuple!(store::ReportStore, key::AbstractString, nt::NamedT
             dz = signfix(_field(nt, :dz)), d = signfix(_field(nt, :d)), g = signfix(_field(nt, :g)),
             diff = _field(nt, :diff, :Estimate), se = _field(nt, :se, :SE),
             ci = (isnothing(lo) || isnothing(hi)) ? nothing : (lo, hi),
+            means = _field(nt, :means), m1 = _field(nt, :m1), m2 = _field(nt, :m2),
+            sds = _field(nt, :sds), sd1 = _field(nt, :sd1), sd2 = _field(nt, :sd2),
             bf01 = _field(nt, :bf01), bf10 = _field(nt, :bf10),
             kwargs...,
         )
+    elseif hasproperty(nt, :mauchly_w) && hasproperty(nt, :p)
+        _record_mauchly!(store, key; mauchly_w = nt.mauchly_w, p = nt.p, kwargs...)
     elseif hasproperty(nt, :r) || hasproperty(nt, :rho)
         lo, hi = _field(nt, :ci_low, :Lower), _field(nt, :ci_high, :Upper)
         _record_correlation!(

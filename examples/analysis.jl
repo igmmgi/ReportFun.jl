@@ -27,16 +27,13 @@ cells |> report!("cell_means";
     label = "tbl-means",
 )
 
-# Table 2: ANOVA summary, built from the recorded entries
-effects = [
-    ("Previous trial", "aov.previouscongruency"),
-    ("Current trial", "aov.currentcongruency"),
-    ("Previous × Current", "aov.previouscongruency_x_currentcongruency"),
-]
-report!("anova", ReportTable(
-    ["Effect", :F => (1, 29), :p, :etap2],
-    [[name, ReportRef("$k.F"), ReportRef("$k.p"), ReportRef("$k.es")] for (name, k) in effects];
+# Table 2: ANOVA summary table directly from `aov`
+ReportTable(aov;
+    effect_map = Dict(
+        "PreviousCongruency" => "Previous trial",
+        "CurrentCongruency" => "Current trial",
+        "PreviousCongruency × CurrentCongruency" => "Previous × Current",
+    ),
     caption = "Repeated-Measures ANOVA on Reaction Times",
-    note = ("Effect sizes are partial ", :etap2, "."),
     label = "tbl-anova",
-))
+) |> report!("anova")

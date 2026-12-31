@@ -107,9 +107,39 @@ end
 Base.:(==)(a::TableGroupRow, b::TableGroupRow) = a.label == b.label && a.add_space == b.add_space
 
 """
+    LatexTableOptions(; floating = true, only_contents = false, environment = :tabular,
+                      two_column = false, landscape = false, placement = "htbp",
+                      font_size = "footnotesize")
+
+LaTeX layout options attached to a [`ReportTable`](@ref) (and overrideable in [`render_table`](@ref)):
+- `floating`: wrap in `\\begin{table}...\\end{table}` + `threeparttable` (`false` emits just the tabular body).
+- `only_contents`: emit only header, rules, and body rows without `\\begin{tabular}` (like `xtable`/`psychReport`).
+- `environment`: `:tabular` (default) or `:longtable` (multi-page table with repeated headers).
+- `two_column`: use `table*` / `sidewaystable*` for two-column journals.
+- `landscape`: use `sidewaystable` (or `\\begin{landscape}` around `longtable`).
+- `placement`: float placement specifier (default `"htbp"`; `""` omits brackets).
+- `font_size`: LaTeX size command without backslash (default `"footnotesize"`; `nothing` omits).
+"""
+Base.@kwdef struct LatexTableOptions
+    floating::Bool = true
+    only_contents::Bool = false
+    environment::Symbol = :tabular
+    two_column::Bool = false
+    landscape::Bool = false
+    placement::String = "htbp"
+    font_size::Union{String,Nothing} = "footnotesize"
+end
+
+function _validate_latex_options(o::LatexTableOptions)::LatexTableOptions
+    o.environment in (:tabular, :longtable) ||
+        throw(ArgumentError("Unsupported LaTeX table environment :$(o.environment). Expected :tabular or :longtable."))
+    return o
+end
+
+"""
     ReportTable
 
-Publication table specification rendered to LaTeX (`booktabs` + `threeparttable`),
+Publication table specification rendered to LaTeX (`booktabs` + `threeparttable` / `longtable`),
 Pandoc/Quarto Markdown, and Typst. See the constructors documented in `tables.jl`.
 """
 struct ReportTable
@@ -124,16 +154,17 @@ struct ReportTable
     note::TableText
     note_macro::Symbol # :tablenotes (threeparttable) or :tablenote (apa7.cls)
     source::Union{String,Nothing}
+    latex_options::LatexTableOptions
 end
 
 _with_source(t::ReportTable, src::Union{String,Nothing}) = ReportTable(
     t.name, t.headers, t.subheaders, t.align, t.rows, t.indent_rows,
-    t.caption, t.label, t.note, t.note_macro, src,
+    t.caption, t.label, t.note, t.note_macro, src, t.latex_options,
 )
 
 _with_name(t::ReportTable, name::AbstractString) = ReportTable(
     String(name), t.headers, t.subheaders, t.align, t.rows, t.indent_rows,
-    t.caption, t.label, t.note, t.note_macro, t.source,
+    t.caption, t.label, t.note, t.note_macro, t.source, t.latex_options,
 )
 
 """
@@ -425,7 +456,33 @@ function _table_to_dict(tbl::ReportTable)
         "note_macro" => string(tbl.note_macro),
     )
     isnothing(tbl.source) || (d["source"] = tbl.source)
+    if tbl.latex_options != LatexTableOptions()
+        lo = tbl.latex_options
+        d["latex_options"] = OrderedDict{String,Any}(
+            "floating" => lo.floating,
+            "only_contents" => lo.only_contents,
+            "environment" => string(lo.environment),
+            "two_column" => lo.two_column,
+            "landscape" => lo.landscape,
+            "placement" => lo.placement,
+            "font_size" => lo.font_size,
+        )
+    end
     return d
+end
+
+function _dict_to_latex_options(d)::LatexTableOptions
+    isnothing(d) && return LatexTableOptions()
+    fs = get(d, "font_size", "footnotesize")
+    return _validate_latex_options(LatexTableOptions(
+        floating = Bool(get(d, "floating", true)),
+        only_contents = Bool(get(d, "only_contents", false)),
+        environment = Symbol(get(d, "environment", "tabular")),
+        two_column = Bool(get(d, "two_column", false)),
+        landscape = Bool(get(d, "landscape", false)),
+        placement = String(get(d, "placement", "htbp")),
+        font_size = isnothing(fs) ? nothing : String(fs),
+    ))
 end
 
 function _dict_to_table(d)::ReportTable
@@ -440,6 +497,7 @@ function _dict_to_table(d)::ReportTable
     hdrs = TableText[_norm_text(_dec(x)) for x in d["headers"]]
     subh = isnothing(get(d, "subheaders", nothing)) ? nothing : TableText[_norm_text(_dec(x)) for x in d["subheaders"]]
     src = isnothing(get(d, "source", nothing)) ? nothing : string(d["source"])
+    lopts = _dict_to_latex_options(get(d, "latex_options", nothing))
     return ReportTable(
         string(d["name"]), hdrs, subh,
         Symbol[Symbol(x) for x in d["align"]], rows,
@@ -447,7 +505,7 @@ function _dict_to_table(d)::ReportTable
         _norm_text(_dec(get(d, "caption", ""))),
         string(get(d, "label", "")),
         _norm_text(_dec(get(d, "note", ""))),
-        Symbol(get(d, "note_macro", "tablenotes")), src,
+        Symbol(get(d, "note_macro", "tablenotes")), src, lopts,
     )
 end
 

@@ -2,7 +2,7 @@ module ReportFunMixedModelsExt
 
 using MixedModels
 using ReportFun
-using ReportFun: OrderedDict, ReportStore
+using ReportFun: OrderedDict, ReportStore, ReportTable
 using StatsAPI
 
 function _is_logit(m::MixedModels.MixedModel)::Bool
@@ -71,22 +71,60 @@ function _term_entries(m::MixedModels.MixedModel, level::Real)
     return entries
 end
 
+function ReportFun._model_table_spec(m::MixedModels.MixedModel, level::Real)
+    terms = _term_entries(m, level)
+    return (
+        terms = terms,
+        is_linear = false,
+        is_logit = _is_logit(m),
+        stat_kind = :z,
+        df = nothing,
+        n_obs = Int(nobs(m)),
+        r2 = nothing,
+        adj_r2 = nothing,
+        aic = try Float64(aic(m)) catch; nothing end,
+        bic = try Float64(bic(m)) catch; nothing end,
+        is_singular = Bool(MixedModels.issingular(m)),
+    )
+end
+
+ReportFun.ReportTable(m::MixedModels.MixedModel; kwargs...) = ReportTable("", m; kwargs...)
+
+function ReportFun.ReportTable(
+    name::AbstractString,
+    m::MixedModels.MixedModel;
+    style::ReportFun.AbstractReportStyle = APA7(),
+    kwargs...,
+)
+    spec = ReportFun._model_table_spec(m, ReportFun.style_config(style).ci_level)
+    return ReportFun._build_regression_table(name, spec; style = style, kwargs...)
+end
+
 """
     report!(store, key, m::MixedModels.MixedModel; term = nothing, include_intercept = false,
-            coef_map = nothing, show_or = false, unit = "", signed = false, digits = nothing) -> m
+            coef_map = nothing, show_or = false, unit = "", signed = false, digits = nothing,
+            table = false, table_kwargs = (;)) -> m
 
 Record fixed effects (`b`, `SE`, `z`, `p`, and Wald CI from `confint(m)`). Pass `term` (name,
 `Symbol`, or index) to record a single coefficient under `key`; omit `term` to record all fixed
 effects under `"\$key.<term>"`. Logistic GLMMs also expose `.or`, `.or_ci`, `.or_str`.
+Pass `table = true` (or a table name) to also record a formatted regression [`ReportTable`](@ref).
 """
 function ReportFun.report!(
     store::ReportStore,
     key::AbstractString,
     m::MixedModels.MixedModel;
+    table::Union{Bool,AbstractString} = false,
+    table_kwargs::NamedTuple = (;),
     kwargs...,
 )
     terms = _term_entries(m, ReportFun.style_config(store.style).ci_level)
     ReportFun._record_model_terms!(store, key, terms; kwargs...)
+    if table !== false
+        tname = table === true ? (isempty(key) ? "model" : String(key)) : String(table)
+        tbl = ReportTable(tname, m; style = store.style, table_kwargs...)
+        ReportFun._put_table!(store, tbl)
+    end
     return m
 end
 

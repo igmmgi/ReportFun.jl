@@ -50,10 +50,16 @@ aov = anova(data, :RT, :Subject; within = [:PreviousCongruency, :CurrentCongruen
 # Simple effects of current congruency (records ce.congruent and ce.incongruent)
 pw = pairwise(emmeans(aov); simple = :CurrentCongruency) |> report!("ce"; unit = "ms", digits = 1)
 
-# Table 1 from a DataFrame (Table 2 is built from the recorded ANOVA entries via ReportTable)
+# Table 1 from a DataFrame, and Table 2 directly from the AnovaResult
 cells = combine(groupby(data, [:PreviousCongruency, :CurrentCongruency]), :RT => mean => :M, :RT => std => :SD)
 cells |> report!("cell_means"; headers = ["Previous trial", "Current trial", :M, :SD],
                  align = [:l, :l, :r, :r], digits = 1, caption = "Mean Reaction Times (ms) by Condition", label = "tbl-means")
+
+ReportTable(aov;
+    effect_map = Dict("PreviousCongruency" => "Previous trial", "CurrentCongruency" => "Current trial",
+                      "PreviousCongruency × CurrentCongruency" => "Previous × Current"),
+    caption = "Repeated-Measures ANOVA on Reaction Times", label = "tbl-anova",
+) |> report!("anova")
 ```
 
 In [examples/manuscript/manuscript.tex](examples/manuscript/manuscript.tex), add `\input{stats}` in the preamble and insert results with `\rep{...}`:
@@ -100,8 +106,9 @@ The same `stats.json` works directly in Typst (`#rep("aov.currentcongruency")`, 
 ## Styles, Extensions, and Submission
 
 - **Styles**: defaults to `APA7()`, with keyword overrides (e.g. `APA7(micro_symbol = :upgreek)`) and `CustomStyle(...)` for custom formatting rules (see the [Guide](https://igmmgi.github.io/ReportFun.jl/guide/) for all options and additional presets).
-- **Package extensions** (loaded automatically): `AnovaFun.jl` (`anova`, `emmeans`, `pairwise`, `paired_ttest`, `independent_ttest`), `MixedModels.jl`, `GLM.jl`, and `HypothesisTests.jl`.
-- **Summaries and custom values**: descriptives (`mean`, `sd`, `min`, `max`), counts/proportions, correlations (`r`, `rho`), Bayes factors (`bf01`, `bf10`), ranges, labelled p-values (`p_min`, `p_adj`, `p_fwer`), and tables (`DataFrame` or `ReportTable`).
+- **Package extensions** (loaded automatically): `AnovaFun.jl` (`anova`, `emmeans`, `pairwise`, `paired_ttest`, `independent_ttest`, plus `sphericity_check` attachment), `MixedModels.jl`, `GLM.jl`, and `HypothesisTests.jl`.
+- **One-liner publication tables**: build `ReportTable`s directly from `AnovaResult` (single or stacked multi-ANOVA), `EmmeansResult` (single or side-by-side multi-DV), `PairwiseResult`, `GLM`/`MixedModels` (single or multi-model comparisons), or any `DataFrame`, with significance stars and LaTeX layout options (`longtable`, `floating = false`, `only_contents`, `table*`, `sidewaystable`, `siunitx` `:S`).
+- **Summaries and custom values**: descriptives (`mean`, `sd`, `min`, `max`), t-test group means (`means`, `sds`), counts/proportions, correlations (`r`, `rho`), Bayes factors (`bf01`, `bf10`), sphericity / Mauchly's $W$ / jackknife $F_c$, ranges, and labelled p-values (`p_min`, `p_adj`, `p_fwer`).
 - **Multi-script projects**: several scripts can write to one `stats.json`; each entry is tagged by script name so re-running one script updates and prunes only its own entries.
 - **Macro-free LaTeX submission**: inline every `\rep{...}` and table into a plain `.tex` file:
   ```julia

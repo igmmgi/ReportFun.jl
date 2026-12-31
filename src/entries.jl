@@ -91,7 +91,19 @@ function _set_p!(out, ctx::RenderContext, p; label::Symbol = :p)
     out["p_val"] = pp.val
     out["p_rel"] = pp.rel
     out["p_str"] = pp.clause
+    out["stars"] = fmt_stars(ctx, p; superscript = false)
     return pp
+end
+
+function _fmt_val_unit(ctx::RenderContext, val_s::AbstractString, unit::AbstractString)::String
+    isempty(unit) && return cell(ctx, val_s)
+    if is_math_target(ctx)
+        if unit == "%" && cell(ctx, val_s) == val_s
+            return val_s * unit_text(ctx, unit)
+        end
+        return math_wrap(ctx, val_s * unit_math(ctx, unit))
+    end
+    return val_s * unit_text(ctx, unit)
 end
 
 # ── ANOVA ───────────────────────────────────────────────────────────────────────────────
@@ -109,14 +121,32 @@ end
 function render_kind(::Val{:anova}, e::ReportEntry, ctx::RenderContext)
     raw, cfg = e.raw, ctx.cfg
     out = OrderedDict{String,String}()
+    d_dig = _meta_int(e, "digits", cfg.stat_digits)
+    is_jk = _meta_bool(e, "jackknife")
+    f_sym = is_jk ? :Fc : :F
+
     df1, df2 = fmt_df(ctx, _reqf(raw, "dfn")), fmt_df(ctx, _reqf(raw, "dfd"))
-    F_s = fmt_num(ctx, _reqf(raw, "F"); digits = _meta_int(e, "digits", cfg.stat_digits))
-    stat_str = sym_eq(ctx, :F, F_s; lhs = sym_with_df(ctx, :F, (df1, df2)))
+    F_s = fmt_num(ctx, _reqf(raw, "F"); digits = d_dig)
+    stat_str = sym_eq(ctx, f_sym, F_s; lhs = sym_with_df(ctx, f_sym, (df1, df2)))
     out["df1"], out["df2"], out["df"] = df1, df2, "$(df1), $(df2)"
     out["F"] = cell(ctx, F_s)
+    is_jk && (out["Fc"] = out["F"])
     out["stat_str"] = stat_str
     pp = _set_p!(out, ctx, _reqf(raw, "p"))
     parts = String[stat_str, pp.clause]
+
+    n_v = _opt(raw, "n_id")
+    isnothing(n_v) || (out["n"] = fmt_int(ctx, n_v))
+    mse_v = _optf(raw, "mse")
+    if !isnothing(mse_v)
+        mse_s = fmt_num(ctx, mse_v; digits = d_dig)
+        out["mse"] = cell(ctx, mse_s)
+        out["mse_str"] = sym_eq(ctx, :MSE, mse_s)
+    end
+    ssn_v = _optf(raw, "ssn")
+    isnothing(ssn_v) || (out["ssn"] = cell(ctx, fmt_num(ctx, ssn_v; digits = d_dig)))
+    ssd_v = _optf(raw, "ssd")
+    isnothing(ssd_v) || (out["ssd"] = cell(ctx, fmt_num(ctx, ssd_v; digits = d_dig)))
 
     es_sym, es_val = _select_anova_es(raw, cfg)
     if !isnothing(es_sym)
@@ -125,14 +155,53 @@ function render_kind(::Val{:anova}, e::ReportEntry, ctx::RenderContext)
         out["es_str"] = sym_eq(ctx, es_sym, es_s)
         push!(parts, out["es_str"])
     end
+
     eps_v = _optf(raw, "epsilon")
-    if !isnothing(eps_v) && eps_v < 1.0 - 1e-9
+    if !isnothing(eps_v)
+        eps_type = Symbol(_meta_str(e, "epsilon_type", "generic"))
+        eps_sym = eps_type === :GG ? :eps_gg : (eps_type === :HF ? :eps_hf : :eps)
+        show_eps = Symbol(_meta_str(e, "show_eps", "auto"))
         eps_s = fmt_num(ctx, eps_v; digits = cfg.stat_digits, bounded = true)
         out["eps"] = cell(ctx, eps_s)
-        out["eps_str"] = sym_eq(ctx, :eps, eps_s)
-        push!(parts, out["eps_str"])
+        eps_type === :GG && (out["eps_gg"] = out["eps"])
+        eps_type === :HF && (out["eps_hf"] = out["eps"])
+        out["eps_str"] = sym_eq(ctx, eps_sym, eps_s)
+        if show_eps === :always || (show_eps === :auto && eps_v < 1.0 - 1e-9)
+            push!(parts, out["eps_str"])
+        end
     end
+
+    mw = _optf(raw, "mauchly_w")
+    mp_v = _optf(raw, "mauchly_p")
+    if !isnothing(mw)
+        w_s = fmt_num(ctx, mw; digits = cfg.stat_digits, bounded = true)
+        out["mauchly_w"] = cell(ctx, w_s)
+        w_eq = sym_eq(ctx, :W_mauchly, w_s)
+        if !isnothing(mp_v)
+            mp = fmt_p(ctx, mp_v)
+            out["mauchly_p"] = mp.cell
+            out["mauchly_p_str"] = mp.clause
+            out["mauchly_str"] = "$(w_eq), $(mp.clause)"
+        else
+            out["mauchly_str"] = w_eq
+        end
+    end
+
     out[""] = join(parts, ", ")
+    return out
+end
+
+# ── Mauchly's test of sphericity ────────────────────────────────────────────────────────
+
+function render_kind(::Val{:mauchly}, e::ReportEntry, ctx::RenderContext)
+    raw, cfg = e.raw, ctx.cfg
+    out = OrderedDict{String,String}()
+    w_s = fmt_num(ctx, _reqf(raw, "W"); digits = _meta_int(e, "digits", cfg.stat_digits), bounded = true)
+    stat_str = sym_eq(ctx, :W_mauchly, w_s)
+    out["W"] = cell(ctx, w_s)
+    out["stat_str"] = stat_str
+    pp = _set_p!(out, ctx, _reqf(raw, "p"))
+    out[""] = "$(stat_str), $(pp.clause)"
     return out
 end
 
@@ -193,6 +262,27 @@ function render_kind(::Val{:ttest}, e::ReportEntry, ctx::RenderContext)
     if !isnothing(lo) && !isnothing(hi)
         out["ci"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit, prefix = false)
         out["ci_str"] = fmt_ci(ctx, lo, hi; digits = d_dig, signed = signed, unit = unit)
+    end
+
+    for (mk, sdk) in (("m1", "sd1"), ("m2", "sd2"))
+        mv = _optf(raw, mk)
+        if !isnothing(mv)
+            ms = fmt_num(ctx, mv; digits = d_dig, signed = signed)
+            out[mk] = _fmt_val_unit(ctx, ms, unit)
+            out["$(mk)_num"] = cell(ctx, ms)
+            out["$(mk)_str"] = sym_eq(ctx, :M, ms; unit = unit)
+        end
+        sv = _optf(raw, sdk)
+        if !isnothing(sv)
+            ss = fmt_num(ctx, sv; digits = d_dig)
+            out[sdk] = cell(ctx, ss)
+            out["$(sdk)_str"] = sym_eq(ctx, :SD, ss; unit = unit)
+            haskey(out, "$(mk)_str") && (out["$(mk)_$(sdk)_str"] = "$(out["$(mk)_str"]), $(out["$(sdk)_str"])")
+        end
+    end
+    if haskey(out, "m1_num") && haskey(out, "m2")
+        sep = _meta_str(e, "means_sep", " vs. ")
+        out["means_str"] = "$(out["m1_num"])$(sep)$(out["m2"])"
     end
 
     bfs = _bf_pair(raw)

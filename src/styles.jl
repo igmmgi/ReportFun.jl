@@ -36,6 +36,8 @@ Fully configurable statistical reporting style.
 - `thousands_sep::Bool = true`: Thousands separators for numbers `>= 1000` (`1,881`; `1{,}881` in LaTeX math).
 - `micro_symbol::Symbol = :mu`: LaTeX micro prefix (`:mu` → `\\mu`, `:upgreek` → `\\upmu`, requires the `upgreek` package).
 - `anova_effect_size::Symbol = :auto`: ANOVA effect size to report (`:auto`, `:etap2`, `:etag2`, `:eta2`, `:omega2`, `:none`).
+- `sig_thresholds::Vector{Pair{Float64,String}}`: Thresholds for significance stars (`[0.001 => "***", 0.01 => "**", 0.05 => "*"]`).
+- `sig_ns::String = ""`: Label used for non-significant values when formatting stars (e.g. `""` or `"ns"`).
 """
 Base.@kwdef struct CustomStyle <: AbstractReportStyle
     name::Symbol = :custom
@@ -60,7 +62,12 @@ Base.@kwdef struct CustomStyle <: AbstractReportStyle
     thousands_sep::Bool = true
     micro_symbol::Symbol = :mu
     anova_effect_size::Symbol = :auto
+    sig_thresholds::Vector{Pair{Float64,String}} = Pair{Float64,String}[0.001 => "***", 0.01 => "**", 0.05 => "*"]
+    sig_ns::String = ""
 end
+
+Base.:(==)(a::CustomStyle, b::CustomStyle) = all(getfield(a, f) == getfield(b, f) for f in fieldnames(CustomStyle))
+Base.:(==)(a::T, b::T) where {T<:AbstractReportStyle} = style_config(a) == style_config(b)
 
 """
     APA7(; kwargs...) <: AbstractReportStyle
@@ -171,9 +178,31 @@ function _style_to_dict(style::AbstractReportStyle)
     conf = OrderedDict{String,Any}()
     for f in fieldnames(CustomStyle)
         v = getfield(cfg, f)
-        conf[string(f)] = v isa Symbol ? string(v) : (v isa Tuple ? collect(v) : v)
+        conf[string(f)] = if v isa Symbol
+            string(v)
+        elseif v isa Tuple
+            collect(v)
+        elseif v isa Vector{Pair{Float64,String}}
+            Any[Any[first(pr), last(pr)] for pr in v]
+        else
+            v
+        end
     end
     return OrderedDict{String,Any}("type" => string(nameof(typeof(style))), "config" => conf)
+end
+
+function _parse_sig_thresholds(v)::Vector{Pair{Float64,String}}
+    out = Pair{Float64,String}[]
+    for item in v
+        if item isa Pair
+            push!(out, Float64(first(item)) => String(last(item)))
+        elseif item isa AbstractDict
+            push!(out, Float64(item["p"]) => String(item["sym"]))
+        else
+            push!(out, Float64(item[1]) => String(item[2]))
+        end
+    end
+    return out
 end
 
 function _style_kwargs_from_dict(conf::AbstractDict)::Dict{Symbol,Any}
@@ -187,6 +216,8 @@ function _style_kwargs_from_dict(conf::AbstractDict)::Dict{Symbol,Any}
             Symbol(v)
         elseif T === Tuple{String,String}
             (String(v[1]), String(v[2]))
+        elseif T === Vector{Pair{Float64,String}}
+            _parse_sig_thresholds(v)
         elseif T === Float64
             Float64(v)
         elseif T === Int

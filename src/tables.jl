@@ -1,25 +1,186 @@
-# Publication table construction and rendering (LaTeX booktabs/threeparttable, Markdown/Quarto, Typst)
+# Publication table construction and rendering (LaTeX booktabs/threeparttable/longtable, Markdown/Quarto, Typst)
+
+const _VALID_ALIGN = (:l, :c, :r, :S)
+
+function _norm_font_size(fs)::Union{String,Nothing}
+    isnothing(fs) && return nothing
+    s = lstrip(strip(String(fs)), '\\')
+    return isempty(s) ? nothing : s
+end
+
+function _build_latex_options(
+    latex_options::Union{LatexTableOptions,Nothing},
+    floating::Bool,
+    only_contents::Bool,
+    environment::Symbol,
+    two_column::Bool,
+    landscape::Bool,
+    placement::AbstractString,
+    font_size::Union{AbstractString,Nothing},
+)::LatexTableOptions
+    isnothing(latex_options) || return _validate_latex_options(latex_options)
+    return _validate_latex_options(LatexTableOptions(
+        floating = floating,
+        only_contents = only_contents,
+        environment = environment,
+        two_column = two_column,
+        landscape = landscape,
+        placement = String(placement),
+        font_size = _norm_font_size(font_size),
+    ))
+end
+
+# ── Structured dynamic-rounding cell constructors ───────────────────────────────────────
+
+function _num_cell(
+    v::Real;
+    digits::Union{Int,Nothing} = nothing,
+    digits_kind::Union{String,Nothing} = nothing,
+    signed::Bool = false,
+    is_p::Bool = false,
+    bounded::Bool = false,
+    is_df::Bool = false,
+    is_stars::Bool = false,
+    attach_stars::Bool = false,
+    p_val::Union{Real,Nothing} = nothing,
+)
+    d = OrderedDict{String,Any}("__num__" => Float64(v))
+    isnothing(digits) || (d["digits"] = Int(digits))
+    isnothing(digits_kind) || (d["digits_kind"] = digits_kind)
+    signed && (d["signed"] = true)
+    is_p && (d["is_p"] = true)
+    bounded && (d["bounded"] = true)
+    is_df && (d["is_df"] = true)
+    is_stars && (d["is_stars"] = true)
+    attach_stars && (d["attach_stars"] = true)
+    isnothing(p_val) || (d["p_val"] = Float64(p_val))
+    return d
+end
+
+_df_pair_cell(df1::Real, df2::Real) = OrderedDict{String,Any}("__df_pair__" => Any[Float64(df1), Float64(df2)])
+
+function _ci_cell(
+    lo::Real,
+    hi::Real;
+    digits::Union{Int,Nothing} = nothing,
+    digits_kind::Union{String,Nothing} = nothing,
+    signed::Bool = false,
+    bounded::Bool = false,
+    unit::AbstractString = "",
+    prefix::Bool = false,
+)
+    d = OrderedDict{String,Any}("__ci__" => Any[Float64(lo), Float64(hi)], "prefix" => prefix)
+    isnothing(digits) || (d["digits"] = Int(digits))
+    isnothing(digits_kind) || (d["digits_kind"] = digits_kind)
+    signed && (d["signed"] = true)
+    bounded && (d["bounded"] = true)
+    isempty(unit) || (d["unit"] = String(unit))
+    return d
+end
+
+function _stat_pair_cell(
+    a::Real,
+    b::Real;
+    digits::Union{Int,Nothing} = nothing,
+    digits_kind::Union{String,Nothing} = "desc",
+    signed::Bool = false,
+    p_val::Union{Real,Nothing} = nothing,
+    attach_stars::Bool = false,
+)
+    d = OrderedDict{String,Any}("__stat_pair__" => Any[Float64(a), Float64(b)])
+    isnothing(digits) || (d["digits"] = Int(digits))
+    isnothing(digits_kind) || (d["digits_kind"] = digits_kind)
+    signed && (d["signed"] = true)
+    attach_stars && (d["attach_stars"] = true)
+    isnothing(p_val) || (d["p_val"] = Float64(p_val))
+    return d
+end
+
+function _m_ci_cell(
+    m::Real,
+    lo::Real,
+    hi::Real;
+    digits::Union{Int,Nothing} = nothing,
+    digits_kind::Union{String,Nothing} = "desc",
+    signed::Bool = false,
+)
+    d = OrderedDict{String,Any}("__m_ci__" => Any[Float64(m), Float64(lo), Float64(hi)])
+    isnothing(digits) || (d["digits"] = Int(digits))
+    isnothing(digits_kind) || (d["digits_kind"] = digits_kind)
+    signed && (d["signed"] = true)
+    return d
+end
+
+_ref_stars_cell(val_key::AbstractString, entry_key::AbstractString) =
+    OrderedDict{String,Any}("__ref_stars__" => Any[String(val_key), String(entry_key)])
+
+# ── Star legend / automatic note helpers ────────────────────────────────────────────────
+
+function _fmt_threshold(thr::Float64, leading_zero::Bool)::String
+    s = rstrip(Printf.format(Printf.Format("%.6f"), thr), '0')
+    dot = findfirst(==('.'), s)
+    if isnothing(dot)
+        s = s * ".00"
+    elseif length(s) - dot < 2
+        s = s * repeat('0', 2 - (length(s) - dot))
+    end
+    return (!leading_zero && startswith(s, "0.")) ? s[2:end] : s
+end
+
+function _stars_note_parts(style::AbstractReportStyle = APA7())::Vector{Any}
+    cfg = style_config(style)
+    thrs = sort(cfg.sig_thresholds; by = first, rev = true)
+    isempty(thrs) && return Any[]
+    parts = Any[]
+    for (i, (thr, sym)) in enumerate(thrs)
+        i > 1 && push!(parts, ", ")
+        push!(parts, sym)
+        push!(parts, :p)
+        push!(parts, " < " * _fmt_threshold(thr, cfg.leading_zero_bounded))
+    end
+    push!(parts, ".")
+    return parts
+end
+
+function _join_note_sentences(sentences::Vector{Vector{Any}})::TableText
+    nonempty = filter(!isempty, sentences)
+    isempty(nonempty) && return ""
+    parts = Any[]
+    for (i, s) in enumerate(nonempty)
+        i > 1 && push!(parts, " ")
+        append!(parts, s)
+    end
+    return RichText(parts)
+end
+
+function _check_stars_mode(include_stars)::Symbol
+    include_stars === false && return :none
+    (include_stars === true || include_stars === :attach) && return :attach
+    include_stars === :column && return :column
+    throw(ArgumentError("Unsupported star mode $(repr(include_stars)). Expected `false`, `true`, `:attach`, or `:column`."))
+end
 
 """
     ReportTable(headers, rows; subheaders = nothing, align = nothing,
                 indent_rows = nothing, caption = "", label = "", note = "",
-                note_macro = :tablenotes, source = nothing)
+                note_macro = :tablenotes, floating = true, only_contents = false,
+                environment = :tabular, two_column = false, landscape = false,
+                placement = "htbp", font_size = "footnotesize", source = nothing)
     ReportTable(name, headers, rows; kwargs...)
-    ReportTable(table_source; headers = nothing, columns = nothing, digits = 2, kwargs...)
+    ReportTable(table_source; headers = nothing, columns = nothing, digits = 2,
+                signed_cols = Set(), p_cols = Set(), bounded_cols = Set(),
+                star_cols = Set(), p_stars = false, kwargs...)
     ReportTable(name, table_source; kwargs...)
+    ReportTable(models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...)
 
 Construct a publication-ready statistical table from explicit rows (supporting [`ReportRef`](@ref)
-cells, `nothing`/`missing` em-dash placeholders, and [`TableGroupRow`](@ref) section headers)
-or from any `Tables.jl`-compatible table (e.g. `DataFrame`, `Vector{<:NamedTuple}`).
-Pass `report!("anova_summary", ReportTable(headers, rows; ...))` or `df |> report!("summary"; ...)`
-to record it under a name.
+cells, `nothing`/`missing` em-dash placeholders, and [`TableGroupRow`](@ref) section headers),
+from any `Tables.jl`-compatible table (e.g. `DataFrame`, `Vector{<:NamedTuple}`), or directly from
+statistical results (`AnovaResult`, `EmmeansResult`, `PairwiseResult`, `GLM`, `MixedModel`, or
+`["Model 1" => m1, "Model 2" => m2]` pairs).
 
-Headers, subheaders, group labels, string cells, captions, and notes are target-agnostic:
-plain Unicode strings (e.g. `"Condition × Dose"`, `"Accuracy (%)"`, `"Amplitude (μV)"`) are
-escaped automatically for each output format; pass a `Symbol` (e.g. `:p`, `:etap2`, `:bf01`),
-a `Pair` for a symbol with degrees of freedom (e.g. `:F => (1, 46)`, `:t => 46`), a `Tuple`
-to mix plain text and symbols (e.g. `(:M, " (", :SD, ") [μV]")`), or `ReportFun.RawTarget`
-for raw per-target markup.
+Column alignments accept `:l`, `:c`, `:r`, and `:S` (`siunitx` decimal alignment in LaTeX;
+falls back to right-alignment in Markdown and Typst).
 """
 ReportTable(headers::AbstractVector, rows::AbstractVector; kwargs...) = ReportTable("", headers, rows; kwargs...)
 
@@ -36,6 +197,14 @@ function ReportTable(
     label::AbstractString = "",
     note = "",
     note_macro::Symbol = :tablenotes,
+    floating::Bool = true,
+    only_contents::Bool = false,
+    environment::Symbol = :tabular,
+    two_column::Bool = false,
+    landscape::Bool = false,
+    placement::AbstractString = "htbp",
+    font_size::Union{AbstractString,Nothing} = "footnotesize",
+    latex_options::Union{LatexTableOptions,Nothing} = nothing,
     source::Union{AbstractString,Nothing} = nothing,
 )
     ncols = length(headers)
@@ -45,6 +214,9 @@ function ReportTable(
     end
     al = isnothing(align) ? vcat([:l], fill(:r, ncols - 1)) : collect(align)
     length(al) == ncols || throw(ArgumentError("align length must match headers ($ncols)"))
+    for a in al
+        a in _VALID_ALIGN || throw(ArgumentError("Unsupported column alignment :$a. Expected one of $_VALID_ALIGN."))
+    end
 
     clean_rows = Any[]
     for r in rows
@@ -60,6 +232,8 @@ function ReportTable(
     ind = isnothing(indent_rows) ? fill(false, length(clean_rows)) : collect(Bool, indent_rows)
     length(ind) == length(clean_rows) || throw(ArgumentError("indent_rows length must match rows"))
 
+    lopts = _build_latex_options(latex_options, floating, only_contents, environment, two_column, landscape, placement, font_size)
+
     return ReportTable(
         String(name),
         TableText[_norm_text(h) for h in headers],
@@ -72,6 +246,7 @@ function ReportTable(
         _norm_text(note),
         note_macro,
         isnothing(source) ? nothing : String(source),
+        lopts,
     )
 end
 
@@ -86,6 +261,11 @@ function ReportTable(
     signed_cols = Set{Symbol}(),
     p_cols = Set{Symbol}(),
     bounded_cols = Set{Symbol}(),
+    star_cols = Set{Symbol}(),
+    p_stars::Union{Bool,Symbol} = false,
+    align::Union{AbstractVector{Symbol},Nothing} = nothing,
+    note = "",
+    style::AbstractReportStyle = APA7(),
     kwargs...,
 )
     Tables.istable(tbl) || throw(ArgumentError("Expected a Tables.jl-compatible table for ReportTable"))
@@ -93,30 +273,298 @@ function ReportTable(
     isempty(rt) && throw(ArgumentError("Cannot build ReportTable from an empty table"))
     all_cols = collect(Symbol, propertynames(first(rt)))
     cols = isnothing(columns) ? all_cols : collect(Symbol, columns)
-    hdrs = isnothing(headers) ? TableText[string(c) for c in cols] : TableText[_norm_text(h) for h in headers]
+    base_hdrs = isnothing(headers) ? TableText[string(c) for c in cols] : TableText[_norm_text(h) for h in headers]
+    length(base_hdrs) == length(cols) || throw(ArgumentError("headers length must match columns ($(length(cols)))"))
+
     s_set = Set{Symbol}(signed_cols)
     p_set = Set{Symbol}(p_cols)
     b_set = Set{Symbol}(bounded_cols)
+    st_set = Set{Symbol}(star_cols)
+    stars_mode = _check_stars_mode(p_stars)
+
+    hdrs = TableText[]
+    al = isnothing(align) ? nothing : Symbol[]
+    if !isnothing(align) && length(align) != length(cols)
+        # Allow callers to pass align already accounting for inserted star columns
+        al = collect(align)
+    end
+    insert_star_after = Bool[stars_mode === :column && (c in p_set) for c in cols]
+    for (i, c) in enumerate(cols)
+        push!(hdrs, base_hdrs[i])
+        if !isnothing(align) && length(align) == length(cols)
+            push!(al, align[i])
+        end
+        if insert_star_after[i]
+            push!(hdrs, "")
+            if !isnothing(align) && length(align) == length(cols)
+                push!(al, :l)
+            end
+        end
+    end
+    if isnothing(al)
+        al = vcat([:l], fill(:r, length(hdrs) - 1))
+        col_pos = 0
+        for (i, c) in enumerate(cols)
+            col_pos += 1
+            if c in st_set
+                al[col_pos] = :l
+            end
+            if insert_star_after[i]
+                col_pos += 1
+                al[col_pos] = :l
+            end
+        end
+    end
 
     rows = Vector{Any}()
     for r in rt
         cells = Any[]
-        for c in cols
+        for (i, c) in enumerate(cols)
             v = getproperty(r, c)
             if ismissing(v) || isnothing(v)
                 push!(cells, nothing)
+                insert_star_after[i] && push!(cells, "")
+            elseif c in st_set && v isa Real
+                push!(cells, _num_cell(v; is_stars = true))
             elseif v isa AbstractFloat
                 d = digits isa Dict ? get(digits, c, 2) : digits
-                push!(cells, (; __num__ = Float64(v), digits = d, signed = (c in s_set), is_p = (c in p_set), bounded = (c in b_set)))
+                is_p_col = c in p_set
+                push!(cells, _num_cell(
+                    v;
+                    digits = d,
+                    signed = (c in s_set),
+                    is_p = is_p_col,
+                    bounded = (c in b_set),
+                    attach_stars = (is_p_col && stars_mode === :attach),
+                ))
+                insert_star_after[i] && push!(cells, _num_cell(v; is_stars = true))
             elseif v isa Symbol
                 push!(cells, string(v))
+                insert_star_after[i] && push!(cells, "")
             else
                 push!(cells, v)
+                insert_star_after[i] && push!(cells, "")
             end
         end
         push!(rows, cells)
     end
-    return ReportTable(name, hdrs, rows; kwargs...)
+
+    has_stars = !isempty(st_set) || (stars_mode !== :none && !isempty(p_set))
+    resolved_note = note === :auto ? (has_stars ? _join_note_sentences([_stars_note_parts(style)]) : "") : note
+    return ReportTable(name, hdrs, rows; align = al, note = resolved_note, kwargs...)
+end
+
+# ── Shared regression & multi-model table builders (used by GLM & MixedModels exts) ─────
+
+function _model_table_spec(m, level::Real)
+    throw(ArgumentError(
+        "No ReportTable builder for $(typeof(m)). Load the corresponding package extension " *
+        "(AnovaFun, GLM, or MixedModels) or construct ReportTable(headers, rows) explicitly.",
+    ))
+end
+
+function _build_regression_table(
+    name::AbstractString,
+    spec;
+    include_intercept::Bool = true,
+    coef_map::Union{AbstractDict,Nothing} = nothing,
+    include_ci::Bool = true,
+    show_or::Union{Bool,Symbol} = :auto,
+    include_stars::Union{Bool,Symbol} = false,
+    digits::Union{Int,Nothing} = nothing,
+    signed::Bool = false,
+    caption = "",
+    label::AbstractString = "",
+    note = :auto,
+    style::AbstractReportStyle = APA7(),
+    align::Union{AbstractVector{Symbol},Nothing} = nothing,
+    kwargs...,
+)::ReportTable
+    stars_mode = _check_stars_mode(include_stars)
+    use_or = show_or === :auto ? spec.is_logit : Bool(show_or)
+    has_ci = include_ci && any(t -> haskey(t.second, "ci_low") && haskey(t.second, "ci_high"), spec.terms)
+    has_or_ci = use_or && include_ci && any(t -> haskey(t.second, "or_ci_low") && haskey(t.second, "or_ci_high"), spec.terms)
+
+    hdrs = Any["Term", :b]
+    al = Symbol[:l, :r]
+    push!(hdrs, :SE); push!(al, :r)
+    if spec.stat_kind === :t && !isnothing(spec.df)
+        push!(hdrs, :t => spec.df); push!(al, :r)
+    else
+        push!(hdrs, spec.stat_kind); push!(al, :r)
+    end
+    push!(hdrs, :p); push!(al, :r)
+    if stars_mode === :column
+        push!(hdrs, ""); push!(al, :l)
+    end
+    if has_ci && !use_or
+        pct = round(Int, 100 * style_config(style).ci_level)
+        push!(hdrs, "$(pct)% CI"); push!(al, :r)
+    end
+    if use_or
+        push!(hdrs, :OR); push!(al, :r)
+        if has_or_ci
+            pct = round(Int, 100 * style_config(style).ci_level)
+            push!(hdrs, "OR $(pct)% CI"); push!(al, :r)
+        end
+    end
+
+    rows = Any[]
+    for (nm, raw) in spec.terms
+        (!include_intercept && nm == "(Intercept)") && continue
+        disp_nm = (!isnothing(coef_map) && haskey(coef_map, nm)) ? coef_map[nm] : nm
+        p_v = Float64(raw["p"])
+        row = Any[
+            disp_nm,
+            _num_cell(raw["b"]; digits = digits, digits_kind = "stat", signed = signed),
+            _num_cell(raw["se"]; digits = digits, digits_kind = "stat"),
+            _num_cell(raw["stat"]; digits_kind = "stat"),
+            _num_cell(p_v; is_p = true, attach_stars = (stars_mode === :attach)),
+        ]
+        stars_mode === :column && push!(row, _num_cell(p_v; is_stars = true))
+        if has_ci && !use_or
+            if haskey(raw, "ci_low") && haskey(raw, "ci_high")
+                push!(row, _ci_cell(raw["ci_low"], raw["ci_high"]; digits = digits, digits_kind = "stat", signed = signed))
+            else
+                push!(row, nothing)
+            end
+        end
+        if use_or
+            push!(row, haskey(raw, "or") ? _num_cell(raw["or"]; digits_kind = "es") : nothing)
+            if has_or_ci
+                if haskey(raw, "or_ci_low") && haskey(raw, "or_ci_high")
+                    push!(row, _ci_cell(raw["or_ci_low"], raw["or_ci_high"]; digits_kind = "es"))
+                else
+                    push!(row, nothing)
+                end
+            end
+        end
+        push!(rows, row)
+    end
+
+    resolved_note = if note === :auto
+        sentences = Vector{Any}[]
+        ctx_t = RenderContext(style, :text)
+        fit_parts = Any[:N, " = $(fmt_int(ctx_t, spec.n_obs))"]
+        if !isnothing(spec.r2)
+            push!(fit_parts, ", ", :R2, " = $(fmt_num(ctx_t, spec.r2; digits = style_config(style).eta_digits, bounded = true))")
+        end
+        if !isnothing(spec.adj_r2)
+            push!(fit_parts, ", ", :R2_adj, " = $(fmt_num(ctx_t, spec.adj_r2; digits = style_config(style).eta_digits, bounded = true))")
+        end
+        push!(fit_parts, ".")
+        push!(sentences, fit_parts)
+        stars_mode !== :none && push!(sentences, _stars_note_parts(style))
+        _join_note_sentences(sentences)
+    else
+        note
+    end
+
+    return ReportTable(
+        name, hdrs, rows;
+        align = isnothing(align) ? al : align,
+        caption = caption, label = label, note = resolved_note,
+        kwargs...,
+    )
+end
+
+function _build_multimodel_table(
+    name::AbstractString,
+    labeled_models::AbstractVector{<:Pair{<:AbstractString}};
+    include_intercept::Bool = true,
+    coef_map::Union{AbstractDict,Nothing} = nothing,
+    include_stars::Union{Bool,Symbol} = :attach,
+    include_fit::Bool = true,
+    digits::Union{Int,Nothing} = nothing,
+    signed::Bool = false,
+    caption = "",
+    label::AbstractString = "",
+    note = :auto,
+    style::AbstractReportStyle = APA7(),
+    align::Union{AbstractVector{Symbol},Nothing} = nothing,
+    kwargs...,
+)::ReportTable
+    isempty(labeled_models) && throw(ArgumentError("Multi-model ReportTable requires at least one model"))
+    stars_mode = _check_stars_mode(include_stars)
+    stars_mode === :column && throw(ArgumentError("Multi-model ReportTable supports `include_stars = false` or `:attach` (not `:column`)."))
+
+    level = style_config(style).ci_level
+    labels = String[String(first(pr)) for pr in labeled_models]
+    specs = [_model_table_spec(last(pr), level) for pr in labeled_models]
+    term_maps = [Dict{String,OrderedDict{String,Any}}(nm => raw for (nm, raw) in sp.terms) for sp in specs]
+
+    all_terms = String[]
+    for sp in specs
+        for (nm, _) in sp.terms
+            (!include_intercept && nm == "(Intercept)") && continue
+            nm in all_terms || push!(all_terms, nm)
+        end
+    end
+
+    hdrs = Any["Term", labels...]
+    subh = Any["", fill((:b, " (", :SE, ")"), length(specs))...]
+    al = vcat([:l], fill(:r, length(specs)))
+
+    rows = Any[]
+    ind = Bool[]
+    for nm in all_terms
+        disp_nm = (!isnothing(coef_map) && haskey(coef_map, nm)) ? coef_map[nm] : nm
+        row = Any[disp_nm]
+        for tm in term_maps
+            if haskey(tm, nm)
+                raw = tm[nm]
+                push!(row, _stat_pair_cell(
+                    raw["b"], raw["se"];
+                    digits = digits, digits_kind = "stat", signed = signed,
+                    p_val = raw["p"], attach_stars = (stars_mode === :attach),
+                ))
+            else
+                push!(row, nothing)
+            end
+        end
+        push!(rows, row)
+        push!(ind, false)
+    end
+
+    if include_fit
+        push!(rows, TableGroupRow("Model fit"))
+        push!(ind, false)
+        push!(rows, Any[:N, [sp.n_obs for sp in specs]...]); push!(ind, true)
+        if any(sp -> !isnothing(sp.r2), specs)
+            push!(rows, Any[:R2, [isnothing(sp.r2) ? nothing : _num_cell(sp.r2; digits_kind = "eta", bounded = true) for sp in specs]...])
+            push!(ind, true)
+        end
+        if any(sp -> !isnothing(sp.adj_r2), specs)
+            push!(rows, Any[:R2_adj, [isnothing(sp.adj_r2) ? nothing : _num_cell(sp.adj_r2; digits_kind = "eta", bounded = true) for sp in specs]...])
+            push!(ind, true)
+        end
+        if any(sp -> !isnothing(sp.aic), specs)
+            push!(rows, Any["AIC", [isnothing(sp.aic) ? nothing : _num_cell(sp.aic; digits = 1) for sp in specs]...])
+            push!(ind, true)
+        end
+    end
+
+    resolved_note = if note === :auto
+        sentences = Vector{Any}[Any["Values are ", :b, " (", :SE, ")."]]
+        stars_mode !== :none && push!(sentences, _stars_note_parts(style))
+        _join_note_sentences(sentences)
+    else
+        note
+    end
+
+    return ReportTable(
+        name, hdrs, rows;
+        subheaders = subh,
+        align = isnothing(align) ? al : align,
+        indent_rows = ind,
+        caption = caption, label = label, note = resolved_note,
+        kwargs...,
+    )
+end
+
+ReportTable(models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...) = ReportTable("", models; kwargs...)
+function ReportTable(name::AbstractString, models::AbstractVector{<:Pair{<:AbstractString}}; kwargs...)
+    return _build_multimodel_table(name, models; kwargs...)
 end
 
 # ── Target-agnostic text rendering ──────────────────────────────────────────────────────
@@ -194,6 +642,36 @@ function _render_text(
     return single_line ? replace(out, '\n' => ' ') : out
 end
 
+function _cell_get(c, k::Symbol, default)
+    if c isa NamedTuple
+        return hasproperty(c, k) ? getproperty(c, k) : default
+    else
+        return get(c, string(k), default)
+    end
+end
+
+function _resolve_cell_digits(cfg::CustomStyle, d, kind)::Int
+    !isnothing(d) && return Int(d)
+    ks = isnothing(kind) ? "stat" : string(kind)
+    ks == "desc" && return cfg.desc_digits
+    ks == "eta" && return cfg.eta_digits
+    ks == "es" && return cfg.es_digits
+    ks == "df" && return cfg.df_digits
+    ks == "p" && return cfg.p_digits
+    return cfg.stat_digits
+end
+
+function _siunitx_cell(s::String)::String
+    startswith(s, "\\multicolumn{") && return s
+    isempty(s) && return "{}"
+    unwrapped = (startswith(s, "\$") && endswith(s, "\$") && count(==('$'), s) == 2) ? s[2:(end - 1)] : s
+    clean = replace(unwrapped, "{,}" => "")
+    if occursin(r"^(?:[<>]\s*)?[+-]?(?:\d+(?:\.\d+)?|\.\d+)$", clean)
+        return clean
+    end
+    return "{$(s)}"
+end
+
 function _render_cell(
     c,
     col_align::Symbol,
@@ -204,43 +682,119 @@ function _render_cell(
 )::String
     t = ctx.target
     dash() = t === :latex ? (col_align === :l ? "---" : "\\multicolumn{1}{c}{---}") : (t === :html ? "&mdash;" : "—")
-    if isnothing(c) || ismissing(c)
-        return dash()
+    raw_out = if isnothing(c) || ismissing(c)
+        dash()
     elseif c isa ReportRef
-        return _resolve_ref(c, store, ctx, missing_ref, tname)
+        _resolve_ref(c, store, ctx, missing_ref, tname)
     elseif c isa Union{Sym,RichText,RawTarget}
-        return _render_text(c, store, ctx; single_line = (t === :markdown), missing_ref = missing_ref, tname = tname)
+        _render_text(c, store, ctx; single_line = (t === :markdown), missing_ref = missing_ref, tname = tname)
     elseif (c isa NamedTuple && hasproperty(c, :__num__)) || (c isa AbstractDict && haskey(c, "__num__"))
-        get_(k, default) = c isa NamedTuple ? (hasproperty(c, k) ? getproperty(c, k) : default) : get(c, string(k), default)
-        v = Float64(get_(:__num__, NaN))
-        isnan(v) && return dash()
-        Bool(get_(:is_p, false)) && return fmt_p(ctx, v).cell
-        s = fmt_num(ctx, v; digits = Int(get_(:digits, ctx.cfg.stat_digits)),
-                    bounded = Bool(get_(:bounded, false)), signed = Bool(get_(:signed, false)))
-        return cell(ctx, s)
+        v = Float64(_cell_get(c, :__num__, NaN))
+        if isnan(v)
+            dash()
+        elseif Bool(_cell_get(c, :is_stars, false))
+            fmt_stars(ctx, v; superscript = false)
+        elseif Bool(_cell_get(c, :is_df, false))
+            fmt_df(ctx, v)
+        elseif Bool(_cell_get(c, :is_p, false))
+            base = fmt_p(ctx, v).cell
+            Bool(_cell_get(c, :attach_stars, false)) ? base * fmt_stars(ctx, v; superscript = true) : base
+        else
+            d = _resolve_cell_digits(ctx.cfg, _cell_get(c, :digits, nothing), _cell_get(c, :digits_kind, nothing))
+            s = fmt_num(ctx, v; digits = d, bounded = Bool(_cell_get(c, :bounded, false)), signed = Bool(_cell_get(c, :signed, false)))
+            base = cell(ctx, s)
+            if Bool(_cell_get(c, :attach_stars, false))
+                pv = _cell_get(c, :p_val, nothing)
+                isnothing(pv) ? base : base * fmt_stars(ctx, Float64(pv); superscript = true)
+            else
+                base
+            end
+        end
+    elseif c isa AbstractDict && haskey(c, "__df_pair__")
+        pair = c["__df_pair__"]
+        d1, d2 = Float64(pair[1]), Float64(pair[2])
+        (isnan(d1) || isnan(d2)) ? dash() : "$(fmt_df(ctx, d1)), $(fmt_df(ctx, d2))"
+    elseif c isa AbstractDict && haskey(c, "__ci__")
+        pair = c["__ci__"]
+        lo, hi = Float64(pair[1]), Float64(pair[2])
+        if isnan(lo) || isnan(hi)
+            dash()
+        else
+            d = _resolve_cell_digits(ctx.cfg, get(c, "digits", nothing), get(c, "digits_kind", nothing))
+            fmt_ci(
+                ctx, lo, hi;
+                digits = d,
+                bounded = Bool(get(c, "bounded", false)),
+                signed = Bool(get(c, "signed", false)),
+                unit = String(get(c, "unit", "")),
+                prefix = Bool(get(c, "prefix", false)),
+            )
+        end
+    elseif c isa AbstractDict && haskey(c, "__stat_pair__")
+        pair = c["__stat_pair__"]
+        a, b = Float64(pair[1]), Float64(pair[2])
+        if isnan(a)
+            dash()
+        else
+            d = _resolve_cell_digits(ctx.cfg, get(c, "digits", nothing), get(c, "digits_kind", "desc"))
+            a_s = cell(ctx, fmt_num(ctx, a; digits = d, signed = Bool(get(c, "signed", false))))
+            if Bool(get(c, "attach_stars", false))
+                pv = get(c, "p_val", nothing)
+                isnothing(pv) || (a_s *= fmt_stars(ctx, Float64(pv); superscript = true))
+            end
+            isnan(b) ? a_s : "$(a_s) ($(cell(ctx, fmt_num(ctx, b; digits = d))))"
+        end
+    elseif c isa AbstractDict && haskey(c, "__m_ci__")
+        triple = c["__m_ci__"]
+        m_v, lo, hi = Float64(triple[1]), Float64(triple[2]), Float64(triple[3])
+        if isnan(m_v)
+            dash()
+        else
+            d = _resolve_cell_digits(ctx.cfg, get(c, "digits", nothing), get(c, "digits_kind", "desc"))
+            sgn = Bool(get(c, "signed", false))
+            m_s = cell(ctx, fmt_num(ctx, m_v; digits = d, signed = sgn))
+            (isnan(lo) || isnan(hi)) ? m_s : "$(m_s) $(fmt_ci(ctx, lo, hi; digits = d, signed = sgn, prefix = false))"
+        end
+    elseif c isa AbstractDict && haskey(c, "__ref_stars__")
+        keys_pair = c["__ref_stars__"]
+        val_k, entry_k = String(keys_pair[1]), String(keys_pair[2])
+        base = _resolve_ref(ReportRef(val_k), store, ctx, missing_ref, tname)
+        if !isnothing(store) && haskey(store.entries, entry_k)
+            pv = _optf(store.entries[entry_k].raw, "p")
+            isnothing(pv) ? base : base * fmt_stars(ctx, pv; superscript = true)
+        else
+            base
+        end
     elseif c isa Integer && !(c isa Bool)
-        return fmt_int(ctx, c)
+        fmt_int(ctx, c)
     elseif c isa AbstractFloat
         isnan(c) && return dash()
-        return cell(ctx, fmt_num(ctx, c; digits = ctx.cfg.stat_digits))
+        cell(ctx, fmt_num(ctx, c; digits = ctx.cfg.stat_digits))
     else
         s = escape_text(ctx, string(c))
-        return t === :markdown ? replace(s, '\n' => ' ') : s
+        t === :markdown ? replace(s, '\n' => ' ') : s
     end
+
+    return (t === :latex && col_align === :S) ? _siunitx_cell(raw_out) : raw_out
 end
 
 """
-    render_table(table_name::AbstractString; style = nothing, target::Symbol = :latex) -> String
-    render_table(store::ReportStore, table_name::AbstractString; style = store.style, target::Symbol = :latex) -> String
-    render_table(table::ReportTable, store = nothing; style = APA7(), target::Symbol = :latex) -> String
+    render_table(table_name::AbstractString; style = nothing, target::Symbol = :latex, kwargs...) -> String
+    render_table(store::ReportStore, table_name::AbstractString; style = store.style, target::Symbol = :latex, kwargs...) -> String
+    render_table(table::ReportTable, store = nothing; style = APA7(), target::Symbol = :latex,
+                 floating = nothing, only_contents = nothing, environment = nothing,
+                 two_column = nothing, landscape = nothing, placement = nothing,
+                 font_size = :unset) -> String
 
-Render `table` as LaTeX (`booktabs` + `threeparttable`), Markdown/Quarto, or Typst markup.
+Render `table` as LaTeX (`booktabs` + `threeparttable` / `longtable`), Markdown/Quarto, or Typst markup.
 When called with just `table_name`, looks up the table in the active store (`report()`).
+LaTeX layout keywords override the options stored on `table.latex_options`.
 """
 function render_table(
     table_name::AbstractString;
     style::Union{AbstractReportStyle,Nothing} = nothing,
     target::Symbol = :latex,
+    kwargs...,
 )::String
     sess = _active_session()
     st = sess.store
@@ -249,7 +803,7 @@ function render_table(
         pk = _apply_prefix(sess, k)
         haskey(st.tables, pk) && (k = pk)
     end
-    return render_table(st, k; style = isnothing(style) ? st.style : style, target = target)
+    return render_table(st, k; style = isnothing(style) ? st.style : style, target = target, kwargs...)
 end
 
 function render_table(
@@ -257,9 +811,32 @@ function render_table(
     table_name::AbstractString;
     style::AbstractReportStyle = store.style,
     target::Symbol = :latex,
+    kwargs...,
 )::String
     haskey(store.tables, String(table_name)) || throw(KeyError("Table '$table_name' not found in ReportStore"))
-    return render_table(store.tables[String(table_name)], store; style = style, target = target)
+    return render_table(store.tables[String(table_name)], store; style = style, target = target, kwargs...)
+end
+
+function _merge_latex_options(
+    base::LatexTableOptions;
+    floating::Union{Bool,Nothing} = nothing,
+    only_contents::Union{Bool,Nothing} = nothing,
+    environment::Union{Symbol,Nothing} = nothing,
+    two_column::Union{Bool,Nothing} = nothing,
+    landscape::Union{Bool,Nothing} = nothing,
+    placement::Union{AbstractString,Nothing} = nothing,
+    font_size = :unset,
+)::LatexTableOptions
+    fs = font_size === :unset ? base.font_size : _norm_font_size(font_size)
+    return _validate_latex_options(LatexTableOptions(
+        floating = isnothing(floating) ? base.floating : floating,
+        only_contents = isnothing(only_contents) ? base.only_contents : only_contents,
+        environment = isnothing(environment) ? base.environment : environment,
+        two_column = isnothing(two_column) ? base.two_column : two_column,
+        landscape = isnothing(landscape) ? base.landscape : landscape,
+        placement = isnothing(placement) ? base.placement : String(placement),
+        font_size = fs,
+    ))
 end
 
 function render_table(
@@ -268,10 +845,22 @@ function render_table(
     style::AbstractReportStyle = isnothing(store) ? APA7() : store.style,
     target::Symbol = :latex,
     missing_ref::Symbol = :error,
+    floating::Union{Bool,Nothing} = nothing,
+    only_contents::Union{Bool,Nothing} = nothing,
+    environment::Union{Symbol,Nothing} = nothing,
+    two_column::Union{Bool,Nothing} = nothing,
+    landscape::Union{Bool,Nothing} = nothing,
+    placement::Union{AbstractString,Nothing} = nothing,
+    font_size = :unset,
 )::String
     ncols = length(table.headers)
     if target === :latex
-        return _render_table_latex(table, store, style, ncols; missing_ref = missing_ref)
+        lopts = _merge_latex_options(
+            table.latex_options;
+            floating = floating, only_contents = only_contents, environment = environment,
+            two_column = two_column, landscape = landscape, placement = placement, font_size = font_size,
+        )
+        return _render_table_latex(table, store, style, ncols, lopts; missing_ref = missing_ref)
     elseif target === :markdown
         return _render_table_markdown(table, store, style, ncols; missing_ref = missing_ref)
     elseif target === :typst
@@ -281,20 +870,9 @@ function render_table(
     end
 end
 
-function _render_table_latex(table::ReportTable, store, style, ncols::Int; missing_ref::Symbol = :error)::String
-    ctx = RenderContext(style, :latex)
+function _latex_header_lines(table::ReportTable, store, ctx::RenderContext, ncols::Int; missing_ref::Symbol = :error)::Vector{String}
     tname = table.name
-    buf = IOBuffer()
-    colspec = "@{}" * join(string.(table.align), "") * "@{}"
-    println(buf, "\\begin{table}[htbp]")
-    println(buf, "  \\centering")
-    println(buf, "  \\begin{threeparttable}")
-    !_is_empty_text(table.caption) && println(buf, "    \\caption{$(_render_text(table.caption, store, ctx; missing_ref = missing_ref, tname = tname))}")
-    !isempty(table.label) && println(buf, "    \\label{$(table.label)}")
-    println(buf, "    \\footnotesize")
-    println(buf, "    \\begin{tabular}{$(colspec)}")
-    println(buf, "      \\toprule")
-
+    lines = String[]
     hdr_cells = [
         begin
             hs = _render_text(table.headers[i], store, ctx; missing_ref = missing_ref, tname = tname)
@@ -302,8 +880,7 @@ function _render_table_latex(table::ReportTable, store, style, ncols::Int; missi
         end
         for i in 1:ncols
     ]
-    println(buf, "      ", join(hdr_cells, " & "), " \\\\")
-
+    push!(lines, join(hdr_cells, " & ") * " \\\\")
     if !isnothing(table.subheaders)
         sub_cells = [
             if _is_empty_text(table.subheaders[i])
@@ -314,27 +891,135 @@ function _render_table_latex(table::ReportTable, store, style, ncols::Int; missi
             end
             for i in 1:ncols
         ]
-        println(buf, "      ", join(sub_cells, " & "), " \\\\")
+        push!(lines, join(sub_cells, " & ") * " \\\\")
     end
-    println(buf, "      \\midrule")
+    return lines
+end
 
+function _latex_body_lines(table::ReportTable, store, ctx::RenderContext, ncols::Int; missing_ref::Symbol = :error)::Vector{String}
+    tname = table.name
+    lines = String[]
     seen_group = false
     for (r_idx, r) in enumerate(table.rows)
         if r isa TableGroupRow
             if seen_group && r.add_space
-                println(buf, "      \\addlinespace")
+                push!(lines, "\\addlinespace")
             end
-            println(buf, "      \\multicolumn{$(ncols)}{@{}l}{\\textit{$(_render_text(r.label, store, ctx; missing_ref = missing_ref, tname = tname))}} \\\\")
+            push!(lines, "\\multicolumn{$(ncols)}{@{}l}{\\textit{$(_render_text(r.label, store, ctx; missing_ref = missing_ref, tname = tname))}} \\\\")
             seen_group = true
         else
             cells = [_render_cell(r[c], table.align[c], store, ctx; missing_ref = missing_ref, tname = tname) for c in 1:ncols]
             if table.indent_rows[r_idx]
                 cells[1] = "\\quad " * cells[1]
             end
-            println(buf, "      ", join(cells, " & "), " \\\\")
+            push!(lines, join(cells, " & ") * " \\\\")
         end
     end
+    return lines
+end
 
+function _render_table_latex(
+    table::ReportTable,
+    store,
+    style,
+    ncols::Int,
+    lopts::LatexTableOptions;
+    missing_ref::Symbol = :error,
+)::String
+    ctx = RenderContext(style, :latex)
+    tname = table.name
+    colspec = "@{}" * join(string.(table.align), "") * "@{}"
+    hdr_lines = _latex_header_lines(table, store, ctx, ncols; missing_ref = missing_ref)
+    body_lines = _latex_body_lines(table, store, ctx, ncols; missing_ref = missing_ref)
+
+    buf = IOBuffer()
+
+    if lopts.only_contents
+        println(buf, "\\toprule")
+        for l in hdr_lines
+            println(buf, l)
+        end
+        println(buf, "\\midrule")
+        for l in body_lines
+            println(buf, l)
+        end
+        print(buf, "\\bottomrule")
+        return String(take!(buf))
+    end
+
+    if lopts.environment === :longtable
+        lopts.landscape && println(buf, "\\begin{landscape}")
+        !isnothing(lopts.font_size) && println(buf, "{\\$(lopts.font_size)")
+        println(buf, "\\begin{longtable}{$(colspec)}")
+        if !_is_empty_text(table.caption) || !isempty(table.label)
+            cap = _is_empty_text(table.caption) ? "" : "\\caption{$(_render_text(table.caption, store, ctx; missing_ref = missing_ref, tname = tname))}"
+            lbl = isempty(table.label) ? "" : "\\label{$(table.label)}"
+            println(buf, "  $(cap)$(lbl) \\\\")
+        end
+        println(buf, "  \\toprule")
+        for l in hdr_lines
+            println(buf, "  ", l)
+        end
+        println(buf, "  \\midrule")
+        println(buf, "  \\endfirsthead")
+        println(buf, "  \\multicolumn{$(ncols)}{@{}l}{\\textit{(continued)}} \\\\")
+        println(buf, "  \\toprule")
+        for l in hdr_lines
+            println(buf, "  ", l)
+        end
+        println(buf, "  \\midrule")
+        println(buf, "  \\endhead")
+        println(buf, "  \\midrule")
+        println(buf, "  \\multicolumn{$(ncols)}{r@{}}{\\textit{(continued on next page)}} \\\\")
+        println(buf, "  \\endfoot")
+        println(buf, "  \\bottomrule")
+        if !_is_empty_text(table.note)
+            note_s = _render_text(table.note, store, ctx; missing_ref = missing_ref, tname = tname)
+            println(buf, "  \\addlinespace")
+            println(buf, "  \\multicolumn{$(ncols)}{@{}p{\\dimexpr\\linewidth-2\\tabcolsep\\relax}}{\\footnotesize \\textit{Note.} $(note_s)} \\\\")
+        end
+        println(buf, "  \\endlastfoot")
+        for l in body_lines
+            println(buf, "  ", l)
+        end
+        print(buf, "\\end{longtable}")
+        !isnothing(lopts.font_size) && print(buf, "\n}")
+        lopts.landscape && print(buf, "\n\\end{landscape}")
+        return String(take!(buf))
+    end
+
+    if !lopts.floating
+        println(buf, "\\begin{tabular}{$(colspec)}")
+        println(buf, "  \\toprule")
+        for l in hdr_lines
+            println(buf, "  ", l)
+        end
+        println(buf, "  \\midrule")
+        for l in body_lines
+            println(buf, "  ", l)
+        end
+        println(buf, "  \\bottomrule")
+        print(buf, "\\end{tabular}")
+        return String(take!(buf))
+    end
+
+    env = (lopts.landscape ? "sidewaystable" : "table") * (lopts.two_column ? "*" : "")
+    pl = isempty(lopts.placement) ? "" : "[$(lopts.placement)]"
+    println(buf, "\\begin{$(env)}$(pl)")
+    println(buf, "  \\centering")
+    println(buf, "  \\begin{threeparttable}")
+    !_is_empty_text(table.caption) && println(buf, "    \\caption{$(_render_text(table.caption, store, ctx; missing_ref = missing_ref, tname = tname))}")
+    !isempty(table.label) && println(buf, "    \\label{$(table.label)}")
+    !isnothing(lopts.font_size) && println(buf, "    \\$(lopts.font_size)")
+    println(buf, "    \\begin{tabular}{$(colspec)}")
+    println(buf, "      \\toprule")
+    for l in hdr_lines
+        println(buf, "      ", l)
+    end
+    println(buf, "      \\midrule")
+    for l in body_lines
+        println(buf, "      ", l)
+    end
     println(buf, "      \\bottomrule")
     println(buf, "    \\end{tabular}")
     if !_is_empty_text(table.note)
@@ -348,7 +1033,7 @@ function _render_table_latex(table::ReportTable, store, style, ncols::Int; missi
         end
     end
     println(buf, "  \\end{threeparttable}")
-    print(buf, "\\end{table}")
+    print(buf, "\\end{$(env)}")
     return String(take!(buf))
 end
 
@@ -403,7 +1088,7 @@ function _render_table_typst(table::ReportTable, store, style, ncols::Int; missi
     ctx = RenderContext(style, :typst)
     tname = table.name
     buf = IOBuffer()
-    al_map = Dict(:l => "left", :c => "center", :r => "right")
+    al_map = Dict(:l => "left", :c => "center", :r => "right", :S => "right")
     al_str = "(" * join([get(al_map, a, "left") for a in table.align], ", ") * ")"
     cols_str = string(ncols)
 

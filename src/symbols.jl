@@ -11,10 +11,15 @@ _upright_row(s::String) = _symrow("\\text{$(s)}", "upright(\"$(s)\")", s, s, s)
 const SYMBOLS = Dict{Symbol,SymbolRow}(
     # Italic single-letter statistics
     (Symbol(s) => _italic_row(s) for s in ("M", "N", "n", "b", "t", "z", "F", "U", "W", "H", "r", "d", "p", "P", "B", "Q", "V", "R", "k"))...,
-    # Italic multi-letter statistics (APA italicizes SD, SE, Mdn, BF)
+    # Italic multi-letter statistics (APA italicizes SD, SE, Mdn, BF, MSE, SS, df)
     :SD => _italic_word_row("SD"),
     :SE => _italic_word_row("SE"),
     :Mdn => _italic_word_row("Mdn"),
+    :MSE => _italic_word_row("MSE"),
+    :SS => _italic_word_row("SS"),
+    :df => _italic_word_row("df"),
+    :df1 => _symrow("\\mathit{df}_{1}", "italic(\"df\")_1", "*df*~1~", "<i>df</i><sub>1</sub>", "df1"),
+    :df2 => _symrow("\\mathit{df}_{2}", "italic(\"df\")_2", "*df*~2~", "<i>df</i><sub>2</sub>", "df2"),
     # Upright abbreviations
     :SEM => _upright_row("SEM"),
     :IQR => _upright_row("IQR"),
@@ -23,6 +28,8 @@ const SYMBOLS = Dict{Symbol,SymbolRow}(
     :AUC => _upright_row("AUC"),
     :ICC => _upright_row("ICC"),
     # Subscripted / Greek symbols
+    :Fc => _symrow("F_{c}", "F_c", "*F*~c~", "<i>F</i><sub>c</sub>", "Fc"),
+    :W_mauchly => _italic_row("W"),
     :dz => _symrow("d_{z}", "d_z", "\$d_{z}\$", "<i>d</i><sub>z</sub>", "dz"),
     :g => _italic_row("g"),
     :etap2 => _symrow("\\eta_{p}^{2}", "eta_p^2", "\$\\eta_{p}^{2}\$", "<i>&eta;</i><sub>p</sub><sup>2</sup>", "eta_p^2"),
@@ -31,6 +38,8 @@ const SYMBOLS = Dict{Symbol,SymbolRow}(
     :omega2 => _symrow("\\omega^{2}", "omega^2", "\$\\omega^{2}\$", "<i>&omega;</i><sup>2</sup>", "omega^2"),
     :epsilon2 => _symrow("\\varepsilon^{2}", "epsilon^2", "\$\\varepsilon^{2}\$", "<i>&epsilon;</i><sup>2</sup>", "epsilon^2"),
     :eps => _symrow("\\varepsilon", "epsilon", "\$\\varepsilon\$", "<i>&epsilon;</i>", "epsilon"),
+    :eps_gg => _symrow("\\varepsilon_{\\text{GG}}", "epsilon_(\"GG\")", "\$\\varepsilon_{\\text{GG}}\$", "<i>&epsilon;</i><sub>GG</sub>", "eps_GG"),
+    :eps_hf => _symrow("\\varepsilon_{\\text{HF}}", "epsilon_(\"HF\")", "\$\\varepsilon_{\\text{HF}}\$", "<i>&epsilon;</i><sub>HF</sub>", "eps_HF"),
     :rho => _symrow("\\rho", "rho", "\$\\rho\$", "<i>&rho;</i>", "rho"),
     :tau => _symrow("\\tau", "tau", "\$\\tau\$", "<i>&tau;</i>", "tau"),
     :chisq => _symrow("\\chi^{2}", "chi^2", "\$\\chi^{2}\$", "<i>&chi;</i><sup>2</sup>", "chi^2"),
@@ -44,7 +53,10 @@ const SYMBOLS = Dict{Symbol,SymbolRow}(
 )
 
 # Quantities bounded in [-1, 1] (leading zero controlled by `leading_zero_bounded`)
-const BOUNDED_SYMBOLS = Set{Symbol}([:p, :P, :r, :rho, :tau, :etap2, :etag2, :eta2, :omega2, :epsilon2, :eps, :R2, :R2_adj, :p_min, :p_adj, :p_fwer])
+const BOUNDED_SYMBOLS = Set{Symbol}([
+    :p, :P, :r, :rho, :tau, :etap2, :etag2, :eta2, :omega2, :epsilon2,
+    :eps, :eps_gg, :eps_hf, :W_mauchly, :R2, :R2_adj, :p_min, :p_adj, :p_fwer,
+])
 
 # Labelled p-values: `report!(key; p_min = v)` renders threshold-safely like `p` ("< .001")
 const P_LABELS = Set{Symbol}([:p_min, :p_adj, :p_fwer])

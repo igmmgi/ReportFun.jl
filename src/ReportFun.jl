@@ -32,11 +32,11 @@ export flatten_latex, format_p
 @static if VERSION >= v"1.11"
     eval(Expr(
         :public,
-        :ReportStore, :ReportEntry, :save!, :load_store, :delete_source!,
+        :ReportStore, :ReportEntry, :LatexTableOptions, :save!, :load_store, :delete_source!,
         :report_flush, :report_batch, :reset_session!,
         :export_latex, :export_quarto, :export_typst,
         :AbstractReportStyle, :style_config, :RenderContext, :render_kind, :register_symbol!,
-        :Sym, :RichText, :RawTarget, :rendered_path, :rendered_flat_map,
+        :fmt_stars, :Sym, :RichText, :RawTarget, :rendered_path, :rendered_flat_map,
     ))
 end
 

@@ -23,6 +23,7 @@ ReportTable
 ReportRef
 TableGroupRow
 render_table
+ReportFun.LatexTableOptions
 ReportFun.Sym
 ReportFun.RichText
 ReportFun.RawTarget
@@ -69,6 +70,7 @@ ReportFun.fmt_num
 ReportFun.fmt_int
 ReportFun.fmt_df
 ReportFun.fmt_p
+ReportFun.fmt_stars
 ReportFun.fmt_ci
 ReportFun.sym_eq
 ReportFun.sym_with_df

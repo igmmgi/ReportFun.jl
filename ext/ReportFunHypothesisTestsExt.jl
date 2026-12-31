@@ -19,6 +19,13 @@ function ReportFun.report!(
     key::AbstractString,
     test::Union{HypothesisTests.OneSampleTTest,HypothesisTests.EqualVarianceTTest,HypothesisTests.UnequalVarianceTTest};
     tail::Symbol = :both,
+    means::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    m1::Union{Real,Nothing} = nothing,
+    m2::Union{Real,Nothing} = nothing,
+    sds::Union{Tuple{Real,Real},AbstractVector{<:Real},Nothing} = nothing,
+    sd1::Union{Real,Nothing} = nothing,
+    sd2::Union{Real,Nothing} = nothing,
+    means_sep::AbstractString = " vs. ",
     unit::AbstractString = "",
     signed::Bool = false,
     digits::Union{Integer,Nothing} = nothing,
@@ -28,6 +35,7 @@ function ReportFun.report!(
         store, key;
         t = test.t, df = test.df, p = pvalue(test; tail = tail),
         diff = diff, se = test.stderr, ci = _safe_confint(test, ReportFun.style_config(store.style).ci_level),
+        means = means, m1 = m1, m2 = m2, sds = sds, sd1 = sd1, sd2 = sd2, means_sep = means_sep,
         unit = unit, signed = signed, digits = digits,
     )
     return test

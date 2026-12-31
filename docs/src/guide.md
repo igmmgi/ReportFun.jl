@@ -59,15 +59,20 @@ and table cells. For an ANOVA effect `aov.cond`:
 | `aov.cond.p_val` | `.001` |
 | `aov.cond.p_rel` | `$< .001$` (always includes the relation, e.g. `$= .048$`) |
 | `aov.cond.p_str` | `$p < .001$` |
+| `aov.cond.stars` | `***` (significance stars; empty when not significant) |
 | `aov.cond.es` / `.es_str` | `.543` / `$\eta_{p}^{2} = .543$` |
+| `aov.cond.mse` / `.mse_str` / `.ssn` / `.ssd` / `.n` | MSE, sums of squares, and participant count (when present) |
+| `aov.cond.eps` / `.eps_str` | Sphericity correction (`$\varepsilon$`, `$\varepsilon_{\text{GG}}$`, or `$\varepsilon_{\text{HF}}$`) |
+| `aov.cond.mauchly_w` / `.mauchly_p` / `.mauchly_str` | Mauchly's test (`$W = .64$, $p = .012$`, when `sphericity = ...` is provided) |
 
 Other entry types add their own sub-keys, for example:
 
-- t-tests: `.t`, `.dz` / `.d` / `.g`, `.diff`, `.ci`, `.ci_str`, `.bf01`, `.bf10`
-- regression terms: `.b`, `.b_str`, `.se`, `.z` / `.t`, `.stat_p_str`, `.ci`, `.or`, `.or_eq`, `.or_ci`, `.or_str`
+- t-tests: `.t`, `.dz` / `.d` / `.g`, `.diff`, `.ci`, `.ci_str`, `.m1` / `.m2`, `.sd1` / `.sd2`, `.means_str` (`500 vs. 549 ms`), `.bf01`, `.bf10`, `.stars`
+- regression terms: `.b`, `.b_str`, `.se`, `.z` / `.t`, `.stat_p_str`, `.ci`, `.or`, `.or_eq`, `.or_ci`, `.or_str`, `.stars`
 - descriptives: `.m`, `.m_str`, `.sd`, `.sd_str`, `.m_sd_cell`, `.m_ci_cell`, `.min`, `.max`, `.range`
 - proportions: `.count`, `.total`, `.pct`, `.ratio`
 - ranges: `.low`, `.high`, `.span`
+- Mauchly's sphericity test: `.W`, `.stat_str`, `.p`, `.p_str`, `.stars`
 
 Call `report()` in the REPL, or open `stats.rendered.json`, to see every key with its rendered text.
 `report("aov.cond.p_str"; target = :latex)` previews a single key.
@@ -78,8 +83,9 @@ Call `report()` in the REPL, or open `stats.rendered.json`, to see every key wit
 
 | Keywords | Entry type |
 |---|---|
-| `F`, `df`, `p`, optional `etap2` / `etag2` / `eta2` / `omega2` | ANOVA effect |
-| `t`, `df`, `p`, optional `dz` / `d` / `g`, `diff`, `ci`, `bf01` | t-test |
+| `F` or `Fc`, `df`, `p`, optional `etap2` / `etag2` / `eta2` / `omega2`, `eps_gg` / `eps_hf`, `mse`, `mauchly_w`/`mauchly_p` | ANOVA effect (`Fc` / `jackknife = true` for jackknife $F_c$) |
+| `mauchly_w`, `p` | Mauchly's test of sphericity (bounded $W$) |
+| `t`, `df`, `p`, optional `dz` / `d` / `g`, `diff`, `ci`, `means = (m1, m2)`, `sds = (sd1, sd2)`, `bf01` | t-test |
 | `b`, `se`, `z` or `t`, `p`, optional `ci`, `odds_ratio = true` | regression term or contrast |
 | `r` or `rho`, `p`, optional `df` / `n`, `partial = true` | correlation |
 | `mean`, optional `sd`, `sem`, `min`, `max`, `ci`, `n` | descriptives |
@@ -114,7 +120,71 @@ If you would rather write the symbol in the manuscript yourself, use the `.p_rel
 always includes the relation: `$p_{\min}$~\rep{tfce.pmin.p_rel}`. Do not write
 `$p_{\min} = \rep{tfce.pmin.p}$`: that breaks as soon as a re-run gives a value below `.001`.
 
+### Sphericity, jackknife ANOVA, and t-test group means
+
+For `AnovaFun.AnovaResult`, pass `epsilon_type = :GG` or `:HF` to distinguish $\varepsilon_{\text{GG}}$
+and $\varepsilon_{\text{HF}}$, `show_eps = :always | :never` to control whether $\varepsilon$ is
+appended in prose, `jackknife = true` (or `Fc = ...`) for jackknife-adjusted $F_c$ statistics, and
+`sphericity = AnovaFun.sphericity_check(aov)` to attach Mauchly's $W$ and $p$ to each effect without
+running inference inside ReportFun:
+
+```julia
+sph = sphericity_check(aov)
+aov |> report!("aov"; epsilon_type = :GG, sphericity = sph)
+# \rep{aov.cond.mauchly_str} → W = .64, p = .012
+# \rep{aov.cond.eps_str}     → ε_GG = .78
+
+report!("lrp.cond"; Fc = 8.45, df = (1, 19), p = 0.009)
+# \rep{lrp.cond}             → F_c(1, 19) = 8.45, p = .009
+```
+
+For two-group t-tests, pass `means = (m1, m2)` (and optionally `sds = (sd1, sd2)`) to expose
+`.m1`, `.m2`, `.m1_sd1_str`, `.m2_sd2_str`, and `.means_str` (e.g. `"500 vs. 549 ms"`):
+
+```julia
+paired_ttest(x, y) |> report!("rt.comp"; means = (mean(x), mean(y)), unit = "ms", digits = 0)
+# \rep{rt.comp.means_str}    → 500 vs. 549 ms
+```
+
+### Significance stars
+
+Every `p`-bearing entry exposes `.stars` (`***`, `**`, `*`, or `sig_ns`, configurable via
+`sig_thresholds` and `sig_ns` on any style). `format_p(p; stars = true)` appends superscript stars
+and `format_p(p; stars = :only)` returns plain stars.
+
 ## Tables
+
+### From statistical models and ANOVAs
+
+`ReportTable` builds publication tables directly from `AnovaFun`, `GLM`, and `MixedModels` objects,
+preserving full precision so tables adapt automatically when rendered under another style:
+
+```julia
+# Single ANOVA (auto-places F(df1, df2) in header when df match, or uses a df column otherwise)
+ReportTable(aov;
+    effect_map = Dict("PreviousCongruency" => "Previous trial"),
+    include_stars = :attach,   # false, :attach (superscript), or :column
+    caption = "Repeated-Measures ANOVA",
+    label = "tbl-anova",
+) |> report!("anova")
+
+# Or record both inline entries and a linked ReportRef table in one pipe:
+aov |> report!("aov"; table = "anova", table_kwargs = (; caption = "ANOVA summary"))
+
+# Stacked multi-ANOVA with section headers
+ReportTable(["Reaction Time" => aov_rt, "Error Rate" => aov_er]) |> report!("anova_both")
+
+# Marginal means (single DV or side-by-side multi-DV)
+ReportTable(em; effect = "PreviousCongruency × CurrentCongruency", digits = 1) |> report!("em_tbl")
+ReportTable(["RT (ms)" => em_rt, "Error (%)" => em_er]; digits = [0, 1], format = :m_sd) |> report!("means_both")
+
+# Pairwise comparisons (auto-grouped by Context)
+ReportTable(pw; digits = 1, unit = "ms") |> report!("pw_tbl")
+
+# Regression (single model or side-by-side multi-model comparison)
+ReportTable(lm_fit; include_stars = :column) |> report!("ols_tbl")
+ReportTable(["Model 1" => m1, "Model 2" => m2]; include_stars = :attach) |> report!("models_cmp")
+```
 
 ### From a table
 
@@ -124,11 +194,15 @@ Any Tables.jl source (for example a `DataFrame`) can be piped into `report!`:
 summary_df |> report!("summary";
     headers = ["Condition", :M, :SD, :p],
     p_cols = [:p],
+    p_stars = :column,         # :column (adds star column), :attach (superscript), or false
     signed_cols = [:M],
     digits = Dict(:M => 2, :SD => 2),
     caption = "Condition means",
+    note = :auto,
 )
 ```
+
+Use `star_cols = [:p]` to render a numeric `p`-value column solely as significance stars.
 
 ### Structured tables
 
@@ -161,9 +235,18 @@ report!("anova_summary", ReportTable(
 ))
 ```
 
-LaTeX output uses `booktabs` and `threeparttable`. Tables can reference keys recorded by other
-scripts. If a referenced key is missing when the files are written, a visible
-`??key??` placeholder is rendered and a warning is printed instead of failing the export.
+LaTeX output defaults to `booktabs` and `threeparttable`, and supports layout options on both
+`ReportTable(...)` and `render_table(...)`:
+
+- `floating = false`: emits `\begin{tabular}...\end{tabular}` without `\begin{table}` or `threeparttable`.
+- `only_contents = true`: emits only `\toprule`, header, `\midrule`, rows, and `\bottomrule` (for embedding in a custom tabular environment).
+- `environment = :longtable`: multi-page `longtable` with repeated headers and continued footers.
+- `two_column = true` (`table*`), `landscape = true` (`sidewaystable` / `\begin{landscape}`), `placement = "t"`, and `font_size = "small"` (or `nothing` to omit).
+- `align` accepts `:S` for `siunitx` decimal-point alignment in LaTeX (falling back to right alignment in Markdown and Typst).
+
+Tables can reference keys recorded by other scripts. If a referenced key is missing when the files
+are written, a visible `??key??` placeholder is rendered and a warning is printed instead of
+failing the export.
 
 ## Styles
 
